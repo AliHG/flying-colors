@@ -43,3 +43,11 @@ data class AuditEventEntity(
     val payloadVersion: Int,
     val createdAtEpochMs: Long,
 )
+
+/** Query result (not a table): income and expense totals for a period, both as positive minor units. */
+data class PeriodTotals(
+    val incomeMinor: Long,
+    val expenseMinor: Long,
+) {
+    val netMinor: Long get() = incomeMinor - expenseMinor
+}

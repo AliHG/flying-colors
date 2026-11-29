@@ -33,6 +33,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
@@ -49,9 +50,6 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import java.math.BigDecimal
-import java.text.NumberFormat
-import java.util.Currency
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -73,6 +71,8 @@ private fun FlyingColorsApp(
     val accountList by accounts.collectAsState(initial = emptyList())
     var showAddAccount by remember { mutableStateOf(false) }
     var transactionAccount by remember { mutableStateOf<AccountEntity?>(null) }
+    // Survives rotation/process recreation so the user stays on the account they opened.
+    var openAccountId by rememberSaveable { mutableStateOf<String?>(null) }
 
     // Check the database itself, not the Flow's initial empty list, so restarts don't add duplicates.
     LaunchedEffect(Unit) {
@@ -83,7 +83,15 @@ private fun FlyingColorsApp(
 
     val colors = if (isSystemInDarkTheme()) darkColorScheme() else lightColorScheme()
     MaterialTheme(colorScheme = colors) {
-        Scaffold(topBar = { TopAppBar(title = { Text("Flying Colors") }) }) { padding ->
+        val detailId = openAccountId
+        if (detailId != null) {
+            AccountDetailScreen(
+                accountId = detailId,
+                repository = repository,
+                onBack = { openAccountId = null },
+                onRecordTransaction = { transactionAccount = it },
+            )
+        } else Scaffold(topBar = { TopAppBar(title = { Text("Flying Colors") }) }) { padding ->
             LazyColumn(
                 modifier = Modifier.fillMaxSize().padding(padding),
                 contentPadding = PaddingValues(16.dp),
@@ -94,7 +102,11 @@ private fun FlyingColorsApp(
                     Text("Encrypted local data. Currency rates and backup come next.")
                 }
                 items(accountList, key = { it.id }) { account ->
-                    AccountCard(account, onRecordTransaction = { transactionAccount = account })
+                    AccountCard(
+                        account,
+                        onOpen = { openAccountId = account.id },
+                        onRecordTransaction = { transactionAccount = account },
+                    )
                 }
                 item {
                     Button(
@@ -227,8 +239,8 @@ private fun AddAccountDialog(
 }
 
 @Composable
-private fun AccountCard(account: AccountEntity, onRecordTransaction: () -> Unit) {
-    Card(modifier = Modifier.fillMaxWidth()) {
+private fun AccountCard(account: AccountEntity, onOpen: () -> Unit, onRecordTransaction: () -> Unit) {
+    Card(onClick = onOpen, modifier = Modifier.fillMaxWidth().testTag("account_card_${account.id}")) {
         Column(modifier = Modifier.padding(16.dp)) {
             Text(account.name, style = MaterialTheme.typography.titleMedium)
             Text(formatMoney(account.balanceMinor, account.currencyCode))
@@ -252,8 +264,9 @@ private fun RecordTransactionDialog(
     var saving by remember { mutableStateOf(false) }
     var saveError by remember { mutableStateOf<String?>(null) }
     val scope = rememberCoroutineScope()
-    val parsedMinor = amountToMinor(amount, account.currencyCode)
-    val canSave = !saving && parsedMinor != null && parsedMinor > 0
+    val parsed = parseAmount(amount, account.currencyCode)
+    val parsedMinor = parsed.minor
+    val canSave = !saving && parsedMinor != null
 
     AlertDialog(
         onDismissRequest = { if (!saving) onDismiss() },
@@ -268,10 +281,8 @@ private fun RecordTransactionDialog(
                     placeholder = { Text("0.00") },
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
                     singleLine = true,
-                    isError = amount.isNotEmpty() && parsedMinor == null,
-                    supportingText = {
-                        if (amount.isNotEmpty() && parsedMinor == null) Text("Enter a positive amount.")
-                    },
+                    isError = parsed.error != null,
+                    supportingText = { parsed.error?.let { Text(it) } },
                     modifier = Modifier.fillMaxWidth().testTag("transaction_amount"),
                 )
                 OutlinedTextField(
@@ -311,26 +322,3 @@ private fun RecordTransactionDialog(
         },
     )
 }
-
-/** Turns stored minor units into display money, e.g. 1050 + USD -> "$10.50", 1050 + JPY -> "¥1,050". */
-private fun formatMoney(amountMinor: Long, currencyCode: String): String {
-    val currency = runCatching { Currency.getInstance(currencyCode) }.getOrNull()
-        ?: return "$amountMinor $currencyCode"
-    val digits = currency.defaultFractionDigits.coerceAtLeast(0)
-    val format = NumberFormat.getCurrencyInstance().apply {
-        this.currency = currency
-        minimumFractionDigits = digits
-        maximumFractionDigits = digits
-    }
-    return format.format(BigDecimal.valueOf(amountMinor, digits))
-}
-
-private fun amountToMinor(input: String, currencyCode: String): Long? = runCatching {
-    val currency = Currency.getInstance(currencyCode)
-    val fractionDigits = currency.defaultFractionDigits.coerceAtLeast(0)
-    // Many keyboards/locales type "10,50"; accept a comma as the decimal separator.
-    BigDecimal(input.trim().replace(',', '.'))
-        .movePointRight(fractionDigits)
-        .longValueExact()
-        .takeIf { it > 0L }
-}.getOrNull()

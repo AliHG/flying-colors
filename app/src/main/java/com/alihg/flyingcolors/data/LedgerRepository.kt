@@ -1,10 +1,40 @@
 package com.alihg.flyingcolors.data
 
 import androidx.room.withTransaction
+import kotlinx.coroutines.flow.Flow
+import java.time.Instant
+import java.time.ZoneId
 import java.util.UUID
 
 class LedgerRepository(private val database: LedgerDatabase) {
     private val dao = database.ledgerDao()
+
+    fun observeAccount(accountId: String): Flow<AccountEntity?> = dao.observeAccount(accountId)
+
+    fun observeEntries(accountId: String, limit: Int = HISTORY_LIMIT): Flow<List<LedgerEntryEntity>> =
+        dao.observeEntries(accountId, limit)
+
+    /** Income/expense totals for the calendar month containing [nowEpochMs], in [zone]. */
+    fun observeMonthTotals(
+        accountId: String,
+        nowEpochMs: Long,
+        zone: ZoneId = ZoneId.systemDefault(),
+    ): Flow<PeriodTotals> {
+        val monthStart = Instant.ofEpochMilli(nowEpochMs).atZone(zone).toLocalDate().withDayOfMonth(1)
+        val from = monthStart.atStartOfDay(zone).toInstant().toEpochMilli()
+        val to = monthStart.plusMonths(1).atStartOfDay(zone).toInstant().toEpochMilli()
+        return dao.observePeriodTotals(accountId, from, to)
+    }
+
+    /**
+     * Ledger invariant: an account's stored balance must equal the sum of its entries.
+     * (Accounts start at zero; any future opening balance must be posted as an entry.)
+     * Read in one transaction so a concurrent write can't produce a false mismatch.
+     */
+    suspend fun checkBalance(accountId: String): BalanceCheck = database.withTransaction {
+        val stored = checkNotNull(dao.accountBalance(accountId)) { "Account does not exist." }
+        BalanceCheck(storedMinor = stored, entriesMinor = dao.entrySum(accountId))
+    }
 
     /** Creates the starter account only when the database really has no accounts. */
     suspend fun ensureDefaultAccount(nowEpochMs: Long) {
@@ -98,3 +128,9 @@ private val knownCurrencyCodes: Set<String> by lazy {
 
 /** True when [code] is a real ISO 4217 currency code, e.g. USD, EUR, EGP. */
 fun isValidCurrencyCode(code: String): Boolean = code in knownCurrencyCodes
+
+const val HISTORY_LIMIT = 200
+
+data class BalanceCheck(val storedMinor: Long, val entriesMinor: Long) {
+    val isConsistent: Boolean get() = storedMinor == entriesMinor
+}

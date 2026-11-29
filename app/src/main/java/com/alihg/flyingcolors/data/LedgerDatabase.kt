@@ -70,6 +70,40 @@ interface LedgerDao {
     @Query("SELECT * FROM accounts ORDER BY name")
     fun observeAccounts(): kotlinx.coroutines.flow.Flow<List<AccountEntity>>
 
+    @Query("SELECT * FROM accounts WHERE id = :accountId")
+    fun observeAccount(accountId: String): kotlinx.coroutines.flow.Flow<AccountEntity?>
+
+    @Query("SELECT balanceMinor FROM accounts WHERE id = :accountId")
+    suspend fun accountBalance(accountId: String): Long?
+
+    /** Newest first; ties broken by insertion time so same-millisecond entries stay in order. */
+    @Query(
+        """
+        SELECT * FROM ledger_entries
+        WHERE accountId = :accountId
+        ORDER BY occurredAtEpochMs DESC, createdAtEpochMs DESC
+        LIMIT :limit
+        """,
+    )
+    fun observeEntries(accountId: String, limit: Int): kotlinx.coroutines.flow.Flow<List<LedgerEntryEntity>>
+
+    /** Totals are always computed from entries, never stored, so they can't drift. */
+    @Query(
+        """
+        SELECT
+            COALESCE(SUM(CASE WHEN amountMinor > 0 THEN amountMinor ELSE 0 END), 0) AS incomeMinor,
+            COALESCE(SUM(CASE WHEN amountMinor < 0 THEN -amountMinor ELSE 0 END), 0) AS expenseMinor
+        FROM ledger_entries
+        WHERE accountId = :accountId
+          AND occurredAtEpochMs >= :fromEpochMs
+          AND occurredAtEpochMs < :toEpochMs
+        """,
+    )
+    fun observePeriodTotals(accountId: String, fromEpochMs: Long, toEpochMs: Long): kotlinx.coroutines.flow.Flow<PeriodTotals>
+
+    @Query("SELECT COALESCE(SUM(amountMinor), 0) FROM ledger_entries WHERE accountId = :accountId")
+    suspend fun entrySum(accountId: String): Long
+
     @Insert(onConflict = OnConflictStrategy.ABORT)
     suspend fun insertEntry(entry: LedgerEntryEntity)
 
