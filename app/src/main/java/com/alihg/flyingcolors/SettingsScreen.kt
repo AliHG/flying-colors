@@ -94,7 +94,7 @@ fun SettingsScreen(
                 }
             }
 
-            CurrencySettingsCard()
+            CurrencySettingsCard(repository)
 
             BackupSection(repository)
 

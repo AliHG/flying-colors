@@ -61,4 +61,43 @@ class ExchangeRatesTest {
         assertEquals(1000L, total.amountMinor)
         assertTrue("USD" in total.missingCurrencies)
     }
+
+    // --- Manual rates take priority over downloaded ones ---
+
+    private val manualUsdEgp = ManualRate("USD", "EGP", BigDecimal("48.50"))
+
+    @Test fun manualRateWinsOverDownloaded() {
+        val c = ExchangeRates.convert(1525, "USD", "EGP", RateSources(listOf(manualUsdEgp), table))!!
+        assertEquals(73962L, c.amountMinor) // 15.25 * 48.50 = 739.625 -> 739.62 (half-even)
+        assertEquals(RateOrigin.MANUAL, c.origin)
+    }
+
+    @Test fun manualRateWorksInReverseDirection() {
+        // EGP 970.00 / 48.50 = USD 20.00
+        val c = ExchangeRates.convert(97000, "EGP", "USD", RateSources(listOf(manualUsdEgp), table))!!
+        assertEquals(2000L, c.amountMinor)
+        assertEquals(RateOrigin.MANUAL, c.origin)
+    }
+
+    @Test fun otherPairsStillUseDownloadedRates() {
+        val c = ExchangeRates.convert(1000, "EUR", "EGP", RateSources(listOf(manualUsdEgp), table))!!
+        assertEquals(60004L, c.amountMinor)
+        assertEquals(RateOrigin.DOWNLOADED, c.origin)
+    }
+
+    @Test fun manualRateWorksOffline() {
+        val c = ExchangeRates.convert(1525, "USD", "EGP", RateSources(listOf(manualUsdEgp), table = null))
+        assertEquals(RateOrigin.MANUAL, c!!.origin)
+        assertNull(ExchangeRates.convert(1000, "EUR", "EGP", RateSources(listOf(manualUsdEgp), table = null)))
+    }
+
+    @Test fun totalReportsWhichCurrenciesUsedManualRates() {
+        val total = ExchangeRates.total(
+            listOf(1525L to "USD", 1000L to "EUR", 500L to "EGP"),
+            "EGP",
+            RateSources(listOf(manualUsdEgp), table),
+        )
+        assertEquals(setOf("USD"), total.manualCurrencies)
+        assertEquals(73962L + 60004L + 500L, total.amountMinor)
+    }
 }

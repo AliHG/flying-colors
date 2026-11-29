@@ -8,10 +8,13 @@ import androidx.room.Query
 import androidx.room.RoomDatabase
 
 /** Current schema version. Backups record it so a restore can check compatibility. */
-const val LEDGER_SCHEMA_VERSION = 4
+const val LEDGER_SCHEMA_VERSION = 5
 
 @Database(
-    entities = [AccountEntity::class, CategoryEntity::class, LedgerEntryEntity::class, AuditEventEntity::class],
+    entities = [
+        AccountEntity::class, CategoryEntity::class, LedgerEntryEntity::class, AuditEventEntity::class,
+        ManualRateEntity::class,
+    ],
     version = LEDGER_SCHEMA_VERSION,
     exportSchema = true,
 )
@@ -116,6 +119,25 @@ interface LedgerDao {
     suspend fun applyBalanceDelta(accountId: String, deltaMinor: Long, updatedAtEpochMs: Long): Int
 
     // --- Backup export / restore (whole-ledger operations, always called inside one transaction) ---
+
+    @Query("SELECT * FROM manual_rates ORDER BY baseCode, quoteCode")
+    fun observeManualRates(): kotlinx.coroutines.flow.Flow<List<ManualRateEntity>>
+
+    @Query("SELECT * FROM manual_rates ORDER BY baseCode, quoteCode")
+    suspend fun allManualRates(): List<ManualRateEntity>
+
+    /** Setting a pair again replaces its rate (it's a setting, not ledger history). */
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun putManualRate(rate: ManualRateEntity)
+
+    @Query("DELETE FROM manual_rates WHERE (baseCode = :a AND quoteCode = :b) OR (baseCode = :b AND quoteCode = :a)")
+    suspend fun deleteManualRatePair(a: String, b: String): Int
+
+    @Query("DELETE FROM manual_rates")
+    suspend fun deleteAllManualRates()
+
+    @Insert(onConflict = OnConflictStrategy.ABORT)
+    suspend fun insertManualRates(rates: List<ManualRateEntity>)
 
     @Query("SELECT * FROM categories ORDER BY id")
     suspend fun allCategories(): List<CategoryEntity>

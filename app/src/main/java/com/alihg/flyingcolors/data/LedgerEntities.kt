@@ -121,3 +121,15 @@ data class PeriodTotals(
 ) {
     val netMinor: Long get() = incomeMinor - expenseMinor
 }
+
+/**
+ * A rate the user typed in: 1 [baseCode] = [rate] [quoteCode]. Used instead of the downloaded rate for
+ * that pair (either direction). [rate] is a decimal string so it's stored exactly, never as a float.
+ */
+@Entity(tableName = "manual_rates", primaryKeys = ["baseCode", "quoteCode"])
+data class ManualRateEntity(
+    val baseCode: String,
+    val quoteCode: String,
+    val rate: String,
+    val updatedAtEpochMs: Long,
+)

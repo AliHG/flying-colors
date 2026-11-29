@@ -8,6 +8,9 @@ import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.fragment.app.FragmentActivity
+import androidx.compose.runtime.CompositionLocalProvider
+import com.alihg.flyingcolors.rates.ManualRate
+import com.alihg.flyingcolors.rates.RateSources
 import com.alihg.flyingcolors.rates.RatesSession
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
@@ -201,7 +204,19 @@ private fun FlyingColorsApp(
     var openAccountId by rememberSaveable { mutableStateOf<String?>(null) }
     var showSettings by rememberSaveable { mutableStateOf(false) }
 
-    run {
+    // Manual rates (user data, in the ledger DB) + downloaded rates (public cache) for every converted amount.
+    val manualRates by remember { repository.observeManualRates() }.collectAsState(initial = emptyList())
+    val ratesState by RatesSession.state.collectAsState()
+    val rateSources = remember(manualRates, ratesState.table) {
+        RateSources(
+            manual = manualRates.mapNotNull { r ->
+                r.rate.toBigDecimalOrNull()?.let { ManualRate(r.baseCode, r.quoteCode, it) }
+            },
+            table = ratesState.table,
+        )
+    }
+
+    CompositionLocalProvider(LocalRateSources provides rateSources) {
         val detailId = openAccountId
         if (showSettings) {
             SettingsScreen(

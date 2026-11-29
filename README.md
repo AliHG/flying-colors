@@ -8,7 +8,7 @@ A local-first personal ledger for Android.
 - Every write (entry, balance change, audit event) happens in one database transaction
 - Optional app lock (fingerprint, face or screen lock)
 - Password-encrypted backup and restore through the system file picker
-- Each account has its own currency; the total is shown in a default currency chosen in Settings, using daily rates from open.er-api.com (display only, nothing about the user is sent). Foreign-currency accounts can also be shown in the default currency.
+- Each account has its own currency; the total is shown in a default currency chosen in Settings, using your own exchange rates where you've set one, otherwise daily rates from open.er-api.com (display only, nothing about the user is sent). Foreign-currency accounts can also be shown in the default currency.
 - No SMS, telemetry/logging, joint accounting, or other network features (the only network use is downloading public exchange rates)
 
 ## TODO

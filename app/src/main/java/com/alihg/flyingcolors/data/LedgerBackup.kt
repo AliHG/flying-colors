@@ -15,6 +15,8 @@ data class LedgerSnapshot(
     val categories: List<CategoryEntity>,
     val entries: List<LedgerEntryEntity>,
     val auditEvents: List<AuditEventEntity>,
+    /** Added in schema v5; older backups have none. */
+    val manualRates: List<ManualRateEntity> = emptyList(),
 )
 
 class InvalidBackupException(message: String) : Exception(message)
@@ -69,6 +71,15 @@ fun LedgerSnapshot.validate() {
         }
     }
 
+    val ratePairs = mutableSetOf<Set<String>>()
+    for (rate in manualRates) {
+        if (!isValidCurrencyCode(rate.baseCode) || !isValidCurrencyCode(rate.quoteCode) || rate.baseCode == rate.quoteCode) {
+            fail("a manual exchange rate has invalid currencies.")
+        }
+        runCatching { parseManualRate(rate.rate) }.getOrElse { fail("a manual exchange rate isn't a valid number.") }
+        if (!ratePairs.add(setOf(rate.baseCode, rate.quoteCode))) fail("a currency pair has two manual rates.")
+    }
+
     val sums = entries.groupBy { it.accountId }.mapValues { (_, list) -> list.sumOf { it.amountMinor } }
     for (account in accounts) {
         if (account.balanceMinor != (sums[account.id] ?: 0L)) fail("the balance of \"${account.name}\" doesn't match its entries.")
@@ -104,6 +115,10 @@ object LedgerSnapshotJson {
             .put("auditEvents", JSONArray(snapshot.auditEvents.map { a ->
                 JSONObject().put("id", a.id).put("aggregateId", a.aggregateId).put("eventType", a.eventType)
                     .put("payloadVersion", a.payloadVersion).put("createdAtEpochMs", a.createdAtEpochMs)
+            }))
+            .put("manualRates", JSONArray(snapshot.manualRates.map { r ->
+                JSONObject().put("baseCode", r.baseCode).put("quoteCode", r.quoteCode).put("rate", r.rate)
+                    .put("updatedAtEpochMs", r.updatedAtEpochMs)
             }))
         val out = ByteArrayOutputStream()
         GZIPOutputStream(out).use { it.write(root.toString().toByteArray(Charsets.UTF_8)) }
@@ -146,6 +161,13 @@ object LedgerSnapshotJson {
                     payloadVersion = o.getInt("payloadVersion"), createdAtEpochMs = o.getLong("createdAtEpochMs"),
                 )
             },
+            // Absent before schema v5.
+            manualRates = root.optJSONArray("manualRates")?.objects()?.map { o ->
+                ManualRateEntity(
+                    baseCode = o.getString("baseCode"), quoteCode = o.getString("quoteCode"),
+                    rate = o.getString("rate"), updatedAtEpochMs = o.getLong("updatedAtEpochMs"),
+                )
+            } ?: emptyList(),
         )
     } catch (e: InvalidBackupException) {
         throw e

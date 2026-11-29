@@ -191,4 +191,30 @@ class LedgerRepositoryTest {
         assertFalse(onlyAccount().showInDefaultCurrency)
         assertEquals(0L, repo.checkBalance(bank.id).storedMinor) // display option never touches money
     }
+
+    @Test fun manualRateIsSavedReplacedAndRemoved() = runBlocking {
+        repo.setManualRate("usd", "EGP", "48,50", 1L)
+        assertEquals(listOf(Triple("USD", "EGP", "48.5")), repo.observeManualRates().first().map { Triple(it.baseCode, it.quoteCode, it.rate) })
+
+        // Setting the reverse direction replaces it: only one rate per pair.
+        repo.setManualRate("EGP", "USD", "0.02", 2L)
+        assertEquals(listOf(Triple("EGP", "USD", "0.02")), repo.observeManualRates().first().map { Triple(it.baseCode, it.quoteCode, it.rate) })
+
+        repo.removeManualRate("USD", "EGP", 3L) // either direction removes the pair
+        assertEquals(0, repo.observeManualRates().first().size)
+    }
+
+    @Test fun badManualRatesAreRejected() = runBlocking {
+        for ((base, quote, rate) in listOf(
+            Triple("USD", "USD", "1"), Triple("USD", "QQQ", "1"), Triple("USD", "EGP", "0"),
+            Triple("USD", "EGP", "-3"), Triple("USD", "EGP", "abc"), Triple("USD", "EGP", "1.123456789"),
+        )) {
+            try {
+                repo.setManualRate(base, quote, rate, 1L)
+                fail("Should reject $base/$quote = $rate")
+            } catch (expected: IllegalArgumentException) {
+            }
+        }
+        assertEquals(0, repo.observeManualRates().first().size)
+    }
 }

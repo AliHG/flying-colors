@@ -165,4 +165,26 @@ class LedgerBackupTest {
         restoreInto.replaceWith(LedgerBackupManager(context, restoreInto).readBackup(file, password), 200L)
         assertTrue(targetDb.ledgerDao().accounts().first { it.name == "Bank" }.showInDefaultCurrency)
     }
+
+    @Test fun manualRatesSurviveBackupAndOldBackupsRestoreWithout() = runBlocking {
+        buildSourceLedger()
+        source.setManualRate("USD", "EGP", "48.50", 60L)
+        val file = LedgerBackupManager(context, source).createBackup(password, 100L)
+
+        restoreInto.setManualRate("EUR", "EGP", "55", 1L) // replaced by the restore
+        restoreInto.replaceWith(LedgerBackupManager(context, restoreInto).readBackup(file, password), 200L)
+        assertEquals(listOf("USD/EGP=48.5"), targetDb.ledgerDao().allManualRates().map { "${it.baseCode}/${it.quoteCode}=${it.rate}" })
+
+        // A backup without the manualRates field (schema <= 4) restores with none.
+        val json = org.json.JSONObject(
+            java.util.zip.GZIPInputStream(LedgerSnapshotJson.encode(source.exportSnapshot(300L)).inputStream())
+                .use { it.readBytes() }.toString(Charsets.UTF_8),
+        )
+        json.remove("manualRates"); json.put("schemaVersion", 4)
+        val old = java.io.ByteArrayOutputStream().also { out ->
+            java.util.zip.GZIPOutputStream(out).use { it.write(json.toString().toByteArray()) }
+        }.toByteArray()
+        restoreInto.replaceWith(LedgerSnapshotJson.decode(old), 400L)
+        assertEquals(0, targetDb.ledgerDao().allManualRates().size)
+    }
 }

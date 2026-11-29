@@ -47,6 +47,35 @@ class LedgerRepository(private val database: LedgerDatabase) {
         }
     }
 
+    fun observeManualRates(): Flow<List<ManualRateEntity>> = dao.observeManualRates()
+
+    /**
+     * Saves "1 [base] = [rate] [quote]", replacing any earlier rate for this pair in either direction.
+     * Display-only: used instead of downloaded rates, never to change ledger amounts.
+     */
+    suspend fun setManualRate(base: String, quote: String, rate: String, nowEpochMs: Long) {
+        val b = base.trim().uppercase()
+        val q = quote.trim().uppercase()
+        val value = parseManualRate(rate)
+        require(isValidCurrencyCode(b) && isValidCurrencyCode(q)) { "Unknown currency code." }
+        require(b != q) { "Pick two different currencies." }
+        database.withTransaction {
+            dao.deleteManualRatePair(b, q)
+            dao.putManualRate(ManualRateEntity(b, q, value.toPlainString(), nowEpochMs))
+            dao.insertAuditEvent(AuditEventEntity(UUID.randomUUID().toString(), "$b/$q", "manual_rate_set", 1, nowEpochMs))
+        }
+    }
+
+    suspend fun removeManualRate(base: String, quote: String, nowEpochMs: Long) {
+        database.withTransaction {
+            if (dao.deleteManualRatePair(base, quote) > 0) {
+                dao.insertAuditEvent(
+                    AuditEventEntity(UUID.randomUUID().toString(), "$base/$quote", "manual_rate_removed", 1, nowEpochMs),
+                )
+            }
+        }
+    }
+
     /** Turns "also show this account in the default currency" on or off. Display-only. */
     suspend fun setShowInDefaultCurrency(accountId: String, show: Boolean, nowEpochMs: Long) {
         database.withTransaction {
@@ -101,6 +130,7 @@ class LedgerRepository(private val database: LedgerDatabase) {
             categories = dao.allCategories(),
             entries = dao.allEntries(),
             auditEvents = dao.allAuditEvents(),
+            manualRates = dao.allManualRates(),
         )
     }
 
@@ -112,6 +142,7 @@ class LedgerRepository(private val database: LedgerDatabase) {
         snapshot.validate()
         database.withTransaction {
             dao.deleteAllAuditEvents()
+            dao.deleteAllManualRates()
             dao.deleteAllReversals()
             dao.deleteAllEntries()
             dao.deleteAllCategories()
@@ -124,6 +155,7 @@ class LedgerRepository(private val database: LedgerDatabase) {
             dao.insertEntries(originals)
             dao.insertEntries(reversals)
             dao.insertAuditEvents(snapshot.auditEvents)
+            dao.insertManualRates(snapshot.manualRates)
             dao.insertAuditEvent(
                 AuditEventEntity(UUID.randomUUID().toString(), "ledger", "ledger_restored", 1, nowEpochMs),
             )
@@ -267,6 +299,19 @@ private val knownCurrencyCodes: Set<String> by lazy {
     java.util.Currency.getAvailableCurrencies()
         .map { it.currencyCode }
         .toSet() - setOf("XXX", "XTS", "XYZ")
+}
+
+/**
+ * Reads a typed rate such as "48.50" or "48,50". Must be positive, at most 8 decimal places and
+ * below one billion, so a typo can't produce an absurd total. Throws with a readable message.
+ */
+fun parseManualRate(text: String): java.math.BigDecimal {
+    val value = text.trim().replace(',', '.').toBigDecimalOrNull()
+        ?: throw IllegalArgumentException("Enter a number, e.g. 48.50")
+    require(value.signum() > 0) { "The rate must be above zero." }
+    require(value.stripTrailingZeros().scale() <= 8) { "Use at most 8 decimal places." }
+    require(value < java.math.BigDecimal("1000000000")) { "That rate is too large." }
+    return value.stripTrailingZeros()
 }
 
 /** All real ISO 4217 codes, sorted. */
