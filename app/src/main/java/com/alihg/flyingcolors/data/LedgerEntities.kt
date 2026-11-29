@@ -50,8 +50,21 @@ data class CategoryEntity(
             childColumns = ["categoryId"],
             onDelete = ForeignKey.RESTRICT,
         ),
+        // A reversal points at the entry it cancels.
+        ForeignKey(
+            entity = LedgerEntryEntity::class,
+            parentColumns = ["id"],
+            childColumns = ["reversesEntryId"],
+            onDelete = ForeignKey.RESTRICT,
+        ),
     ],
-    indices = [Index("accountId"), Index("occurredAtEpochMs"), Index("categoryId")],
+    indices = [
+        Index("accountId"),
+        Index("occurredAtEpochMs"),
+        Index("categoryId"),
+        // Unique: an entry can be reversed at most once (enforced by the database, not just the UI).
+        Index(value = ["reversesEntryId"], unique = true),
+    ],
 )
 data class LedgerEntryEntity(
     @PrimaryKey val id: String,
@@ -65,13 +78,25 @@ data class LedgerEntryEntity(
     val note: String,
     val occurredAtEpochMs: Long,
     val createdAtEpochMs: Long,
+    /**
+     * Set only on a reversal: the id of the entry it cancels. A reversal has the same kind and
+     * category as its original and the opposite amount, so the pair nets to zero everywhere.
+     */
+    val reversesEntryId: String? = null,
 )
 
-/** Query result (not a table): an entry plus its category name for display. */
+/** Query result (not a table): an entry plus what the history list needs to describe it. */
 data class EntryWithCategory(
     @androidx.room.Embedded val entry: LedgerEntryEntity,
     val categoryName: String?,
-)
+    /** Id of the reversal that cancels this entry, if it has been reversed. */
+    val reversedByEntryId: String?,
+    /** For a reversal: the note of the entry it cancels. */
+    val originalNote: String?,
+) {
+    val isReversal: Boolean get() = entry.reversesEntryId != null
+    val isReversed: Boolean get() = reversedByEntryId != null
+}
 
 @Entity(tableName = "audit_events", indices = [Index("aggregateId"), Index("createdAtEpochMs")])
 data class AuditEventEntity(

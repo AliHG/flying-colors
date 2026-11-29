@@ -7,7 +7,7 @@ import androidx.sqlite.db.SupportSQLiteDatabase
  * Every schema change gets an explicit, tested migration (see LedgerMigrationTest).
  * The SQL must match the exported schema in app/schemas/ exactly, or Room refuses to open the DB.
  */
-val LEDGER_MIGRATIONS: Array<Migration> = arrayOf(MIGRATION_1_2)
+val LEDGER_MIGRATIONS: Array<Migration> = arrayOf(MIGRATION_1_2, MIGRATION_2_3)
 
 /**
  * v1 -> v2: adds categories, and gives every entry an explicit kind.
@@ -49,6 +49,23 @@ object MIGRATION_1_2 : Migration(1, 2) {
         )
         db.execSQL(
             "CREATE INDEX IF NOT EXISTS `index_ledger_entries_categoryId` ON `ledger_entries` (`categoryId`)",
+        )
+    }
+}
+
+/**
+ * v2 -> v3: reversals. Adds a nullable self-reference from a reversal to the entry it cancels,
+ * with a unique index so an entry can be reversed at most once. Existing rows get NULL (not reversals).
+ */
+object MIGRATION_2_3 : Migration(2, 3) {
+    override fun migrate(db: SupportSQLiteDatabase) {
+        db.execSQL(
+            "ALTER TABLE `ledger_entries` ADD COLUMN `reversesEntryId` TEXT " +
+                "REFERENCES `ledger_entries`(`id`) ON UPDATE NO ACTION ON DELETE RESTRICT",
+        )
+        db.execSQL(
+            "CREATE UNIQUE INDEX IF NOT EXISTS `index_ledger_entries_reversesEntryId` " +
+                "ON `ledger_entries` (`reversesEntryId`)",
         )
     }
 }

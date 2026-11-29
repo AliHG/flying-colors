@@ -79,4 +79,58 @@ class LedgerMigrationTest {
             context.deleteDatabase(dbName)
         }
     }
+
+    @Test
+    fun migrate2To3_addsReversalLinkAndKeepsData() {
+        helper.createDatabase(dbName, 2).apply {
+            execSQL("INSERT INTO accounts VALUES ('cash', 'Cash', 'USD', 1425, 1, 4)")
+            execSQL("INSERT INTO categories VALUES ('food', 'Food & groceries', 'EXPENSE', 1)")
+            execSQL("INSERT INTO ledger_entries VALUES ('e1', 'cash', 'INCOME', 2550, 'USD', NULL, 'Salary', 2, 2)")
+            execSQL("INSERT INTO ledger_entries VALUES ('e2', 'cash', 'EXPENSE', -1025, 'USD', 'food', 'Groceries', 3, 3)")
+            execSQL("INSERT INTO ledger_entries VALUES ('e3', 'cash', 'EXPENSE', -100, 'USD', NULL, 'hh', 4, 4)")
+            close()
+        }
+
+        val migrated = helper.runMigrationsAndValidate(dbName, 3, true, MIGRATION_2_3)
+        migrated.query("SELECT COUNT(*), COUNT(reversesEntryId), SUM(amountMinor) FROM ledger_entries").use { c ->
+            c.moveToFirst()
+            assertEquals(3, c.getInt(0))
+            assertEquals(0, c.getInt(1)) // no existing entry is a reversal
+            assertEquals(1425L, c.getLong(2))
+        }
+        migrated.query("SELECT categoryId FROM ledger_entries WHERE id = 'e2'").use { c ->
+            c.moveToFirst(); assertEquals("food", c.getString(0))
+        }
+        migrated.query("PRAGMA foreign_key_check").use { c -> assertEquals(0, c.count) }
+        migrated.close()
+        InstrumentationRegistry.getInstrumentation().targetContext.deleteDatabase(dbName)
+    }
+
+    @Test
+    fun migrate1To3_fullPathOpensAndReverses() {
+        helper.createDatabase(dbName, 1).apply {
+            execSQL("INSERT INTO accounts VALUES ('cash', 'Cash', 'USD', 1525, 1, 3)")
+            execSQL("INSERT INTO ledger_entries VALUES ('e1', 'cash', 2550, 'USD', 'Salary', 2, 2)")
+            execSQL("INSERT INTO ledger_entries VALUES ('e2', 'cash', -1025, 'USD', 'Groceries', 3, 3)")
+            close()
+        }
+        helper.runMigrationsAndValidate(dbName, 3, true, *LEDGER_MIGRATIONS).close()
+
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val db = Room.databaseBuilder(context, LedgerDatabase::class.java, dbName)
+            .addMigrations(*LEDGER_MIGRATIONS)
+            .build()
+        try {
+            val repo = LedgerRepository(db)
+            runBlocking {
+                repo.reverseEntry("e2", 10L) // an entry created before reversals existed can be reversed
+                val check = repo.checkBalance("cash")
+                assertEquals(2550L, check.storedMinor)
+                assertTrue(check.isConsistent)
+            }
+        } finally {
+            db.close()
+            context.deleteDatabase(dbName)
+        }
+    }
 }

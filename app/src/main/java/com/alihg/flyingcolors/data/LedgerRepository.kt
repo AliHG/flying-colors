@@ -99,6 +99,35 @@ class LedgerRepository(private val database: LedgerDatabase) {
     }
 
     /**
+     * Cancels a posted entry without editing or deleting it: posts a new entry with the same kind,
+     * category, account and date, the opposite amount, and a link back to the original.
+     * Reversal entry, balance change and audit event succeed or fail together.
+     * Dated like the original so the pair nets to zero in that period's totals.
+     */
+    suspend fun reverseEntry(entryId: String, nowEpochMs: Long): LedgerEntryEntity = database.withTransaction {
+        val original = checkNotNull(dao.entry(entryId)) { "Entry does not exist." }
+        require(original.reversesEntryId == null) { "A reversal can't be reversed. Record a new entry instead." }
+        require(!dao.isReversed(entryId)) { "This entry has already been reversed." }
+
+        check(dao.applyBalanceDelta(original.accountId, -original.amountMinor, nowEpochMs) == 1) {
+            "Account does not exist."
+        }
+        val reversal = original.copy(
+            id = UUID.randomUUID().toString(),
+            amountMinor = -original.amountMinor,
+            note = "",
+            createdAtEpochMs = nowEpochMs,
+            reversesEntryId = original.id,
+        )
+        // The unique index on reversesEntryId also stops a second reversal if two ever race.
+        dao.insertEntry(reversal)
+        dao.insertAuditEvent(
+            AuditEventEntity(UUID.randomUUID().toString(), reversal.id, "ledger_entry_reversed", 1, nowEpochMs),
+        )
+        reversal
+    }
+
+    /**
      * Ledger entry, balance mutation, and audit event succeed or fail together.
      * [amountMinor] is the positive size of the entry; its sign comes from [kind].
      */

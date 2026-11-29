@@ -2,6 +2,12 @@ package com.alihg.flyingcolors
 
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.isSystemInDarkTheme
+import androidx.compose.foundation.clickable
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.ui.text.style.TextDecoration
+import kotlinx.coroutines.launch
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
@@ -72,6 +78,7 @@ fun AccountDetailScreen(
 
     // Re-check the ledger invariant whenever the balance changes.
     var balanceCheck by remember(accountId) { mutableStateOf<BalanceCheck?>(null) }
+    var selectedEntryId by remember(accountId) { mutableStateOf<String?>(null) }
     LaunchedEffect(accountId, account?.balanceMinor) {
         if (account != null) {
             balanceCheck = withContext(Dispatchers.IO) { repository.checkBalance(accountId) }
@@ -124,7 +131,7 @@ fun AccountDetailScreen(
                         Card(modifier = Modifier.fillMaxWidth()) {
                             list.forEachIndexed { index, entry ->
                                 if (index > 0) HorizontalDivider()
-                                EntryRow(entry)
+                                EntryRow(entry, onClick = { selectedEntryId = entry.entry.id })
                             }
                         }
                     }
@@ -140,6 +147,17 @@ fun AccountDetailScreen(
                 }
             }
         }
+    }
+
+    // Looked up from the live list so the dialog reflects a reversal as soon as it's saved.
+    entries?.firstOrNull { it.entry.id == selectedEntryId }?.let { selected ->
+        EntryDetailsDialog(
+            row = selected,
+            onDismiss = { selectedEntryId = null },
+            onReverse = {
+                withContext(Dispatchers.IO) { repository.reverseEntry(selected.entry.id, System.currentTimeMillis()) }
+            },
+        )
     }
 }
 
@@ -199,23 +217,42 @@ private fun BalanceMismatchCard(check: BalanceCheck, currencyCode: String) {
     }
 }
 
-@Composable
-private fun EntryRow(row: EntryWithCategory) {
+private fun entryTitle(row: EntryWithCategory): String {
     val entry = row.entry
-    val isIncome = entry.kind == EntryKind.INCOME
+    return if (row.isReversal) {
+        "Reversal: " + (row.originalNote?.ifBlank { null } ?: row.categoryName ?: entry.kind.label())
+    } else {
+        entry.note.ifBlank { row.categoryName ?: entry.kind.label() }
+    }
+}
+
+@Composable
+private fun EntryRow(row: EntryWithCategory, onClick: () -> Unit) {
+    val entry = row.entry
     // Title: the note if there is one, else the category, else the kind.
-    // Subtitle: category (when the title is the note), then date.
-    val title = entry.note.ifBlank { row.categoryName ?: entry.kind.label() }
+    // Subtitle: category (when the title is the note), "Reversed" if cancelled, then date.
     val subtitle = listOfNotNull(
-        row.categoryName?.takeIf { entry.note.isNotBlank() },
+        row.categoryName?.takeIf { entry.note.isNotBlank() && !row.isReversal },
+        "Reversed".takeIf { row.isReversed },
         formatEntryDate(entry.occurredAtEpochMs),
     ).joinToString(" · ")
+    // A cancelled pair stays visible but steps back, so live entries stand out.
+    val muted = row.isReversed || row.isReversal
     Row(
-        modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 12.dp),
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable(onClick = onClick)
+            .padding(horizontal = 16.dp, vertical = 12.dp)
+            .testTag("entry_${entry.id}"),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Column(modifier = Modifier.weight(1f)) {
-            Text(title, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            Text(
+                entryTitle(row),
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                color = if (muted) MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.onSurface,
+            )
             Text(
                 subtitle,
                 style = MaterialTheme.typography.bodySmall,
@@ -225,11 +262,113 @@ private fun EntryRow(row: EntryWithCategory) {
         Spacer(Modifier.width(12.dp))
         Text(
             formatSignedMoney(entry.amountMinor, entry.currencyCode),
-            color = if (isIncome) incomeColor() else MaterialTheme.colorScheme.error,
+            color = amountColor(entry.amountMinor).copy(alpha = if (muted) 0.6f else 1f),
             fontWeight = FontWeight.Medium,
+            textDecoration = if (row.isReversed) TextDecoration.LineThrough else null,
         )
     }
 }
+
+@Composable
+private fun EntryDetailsDialog(
+    row: EntryWithCategory,
+    onDismiss: () -> Unit,
+    onReverse: suspend () -> Unit,
+) {
+    val entry = row.entry
+    var confirming by remember(entry.id) { mutableStateOf(false) }
+    var working by remember(entry.id) { mutableStateOf(false) }
+    var error by remember(entry.id) { mutableStateOf<String?>(null) }
+    val scope = rememberCoroutineScope()
+    val canReverse = !row.isReversal && !row.isReversed
+
+    AlertDialog(
+        onDismissRequest = { if (!working) onDismiss() },
+        title = { Text(if (confirming) "Reverse this entry?" else entryTitle(row)) },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                if (confirming) {
+                    val undo = formatSignedMoney(-entry.amountMinor, entry.currencyCode)
+                    Text(
+                        "This records a reversal of $undo that cancels this ${entry.kind.label().lowercase()}. " +
+                            "The original stays in your history, marked as reversed, and the balance changes by $undo.",
+                    )
+                    Text(
+                        "A reversal can't be undone. If you reverse by mistake, record the entry again.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                } else {
+                    DetailLine("Amount", formatSignedMoney(entry.amountMinor, entry.currencyCode))
+                    DetailLine("Type", entry.kind.label())
+                    DetailLine("Category", row.categoryName ?: "Uncategorized")
+                    DetailLine("Date", formatEntryDate(entry.occurredAtEpochMs))
+                    if (entry.note.isNotBlank()) DetailLine("Note", entry.note)
+                    when {
+                        row.isReversed -> Text(
+                            "Reversed. A matching reversal cancels this entry.",
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                        row.isReversal -> Text(
+                            "This reversal cancels “${entryTitle(row).removePrefix("Reversal: ")}”. " +
+                                "Reversals can't be reversed.",
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                }
+                error?.let { Text(it, color = MaterialTheme.colorScheme.error) }
+            }
+        },
+        confirmButton = {
+            when {
+                confirming -> TextButton(
+                    enabled = !working,
+                    onClick = {
+                        working = true
+                        scope.launch {
+                            try {
+                                onReverse()
+                                onDismiss()
+                            } catch (e: Exception) {
+                                error = e.message ?: "Couldn't reverse the entry."
+                                working = false
+                                confirming = false
+                            }
+                        }
+                    },
+                    modifier = Modifier.testTag("confirm_reverse"),
+                ) { Text("Reverse", color = MaterialTheme.colorScheme.error) }
+                canReverse -> TextButton(
+                    onClick = { confirming = true; error = null },
+                    modifier = Modifier.testTag("reverse_entry"),
+                ) { Text("Reverse entry") }
+                else -> TextButton(onClick = onDismiss) { Text("Close") }
+            }
+        },
+        dismissButton = {
+            if (confirming || canReverse) {
+                TextButton(
+                    enabled = !working,
+                    onClick = { if (confirming) confirming = false else onDismiss() },
+                ) { Text(if (confirming) "Back" else "Close") }
+            }
+        },
+    )
+}
+
+@Composable
+private fun DetailLine(label: String, value: String) {
+    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+        Text(label, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        Spacer(Modifier.width(16.dp))
+        Text(value)
+    }
+}
+
+/** Money in is green, money out is red; every amount also carries a +/− sign. */
+@Composable
+private fun amountColor(amountMinor: Long): Color =
+    if (amountMinor > 0) incomeColor() else MaterialTheme.colorScheme.error
 
 /** Green that stays readable on both light and dark surfaces. Amounts also carry a +/− sign. */
 @Composable

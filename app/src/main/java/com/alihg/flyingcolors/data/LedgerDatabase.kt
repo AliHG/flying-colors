@@ -16,7 +16,7 @@ import androidx.security.crypto.MasterKey
 
 @Database(
     entities = [AccountEntity::class, CategoryEntity::class, LedgerEntryEntity::class, AuditEventEntity::class],
-    version = 2,
+    version = 3,
     exportSchema = true,
 )
 abstract class LedgerDatabase : RoomDatabase() {
@@ -81,9 +81,14 @@ interface LedgerDao {
     /** Newest first; ties broken by insertion time so same-millisecond entries stay in order. */
     @Query(
         """
-        SELECT ledger_entries.*, categories.name AS categoryName
+        SELECT ledger_entries.*,
+               categories.name AS categoryName,
+               reversal.id AS reversedByEntryId,
+               original.note AS originalNote
         FROM ledger_entries
         LEFT JOIN categories ON categories.id = ledger_entries.categoryId
+        LEFT JOIN ledger_entries AS reversal ON reversal.reversesEntryId = ledger_entries.id
+        LEFT JOIN ledger_entries AS original ON original.id = ledger_entries.reversesEntryId
         WHERE ledger_entries.accountId = :accountId
         ORDER BY ledger_entries.occurredAtEpochMs DESC, ledger_entries.createdAtEpochMs DESC
         LIMIT :limit
@@ -107,12 +112,16 @@ interface LedgerDao {
     )
     fun observeCategories(kind: EntryKind): kotlinx.coroutines.flow.Flow<List<CategoryEntity>>
 
-    /** Totals are always computed from entries, never stored, so they can't drift. */
+    /**
+     * Totals are always computed from entries, never stored, so they can't drift.
+     * Grouped by kind (not sign) so a reversal nets against its own kind: reversing a $10 expense
+     * lowers expenses by $10 rather than showing up as $10 of income.
+     */
     @Query(
         """
         SELECT
-            COALESCE(SUM(CASE WHEN amountMinor > 0 THEN amountMinor ELSE 0 END), 0) AS incomeMinor,
-            COALESCE(SUM(CASE WHEN amountMinor < 0 THEN -amountMinor ELSE 0 END), 0) AS expenseMinor
+            COALESCE(SUM(CASE WHEN kind = 'INCOME' THEN amountMinor ELSE 0 END), 0) AS incomeMinor,
+            COALESCE(SUM(CASE WHEN kind = 'EXPENSE' THEN -amountMinor ELSE 0 END), 0) AS expenseMinor
         FROM ledger_entries
         WHERE accountId = :accountId
           AND occurredAtEpochMs >= :fromEpochMs
@@ -123,6 +132,12 @@ interface LedgerDao {
 
     @Query("SELECT COALESCE(SUM(amountMinor), 0) FROM ledger_entries WHERE accountId = :accountId")
     suspend fun entrySum(accountId: String): Long
+
+    @Query("SELECT * FROM ledger_entries WHERE id = :entryId")
+    suspend fun entry(entryId: String): LedgerEntryEntity?
+
+    @Query("SELECT EXISTS(SELECT 1 FROM ledger_entries WHERE reversesEntryId = :entryId)")
+    suspend fun isReversed(entryId: String): Boolean
 
     @Insert(onConflict = OnConflictStrategy.ABORT)
     suspend fun insertEntry(entry: LedgerEntryEntity)

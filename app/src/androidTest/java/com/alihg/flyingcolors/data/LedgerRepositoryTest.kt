@@ -126,4 +126,59 @@ class LedgerRepositoryTest {
         } catch (expected: IllegalArgumentException) {
         }
     }
+
+    private suspend fun cashWithGroceries(): Pair<String, String> {
+        repo.createAccount("Cash", "USD", 1L)
+        val id = onlyAccount().id
+        val food = repo.createCategory("Food", EntryKind.EXPENSE, 1L)
+        repo.recordEntry(id, EntryKind.INCOME, 2550, "USD", null, "Salary", 10L)
+        repo.recordEntry(id, EntryKind.EXPENSE, 1025, "USD", food.id, "Groceries", 20L)
+        val groceries = repo.observeEntries(id).first().first { it.entry.note == "Groceries" }.entry.id
+        return id to groceries
+    }
+
+    @Test fun reversalRestoresBalanceAndKeepsBothEntries() = runBlocking {
+        val (id, groceries) = cashWithGroceries()
+        val reversal = repo.reverseEntry(groceries, 30L)
+
+        assertEquals(1025L, reversal.amountMinor)
+        assertEquals(EntryKind.EXPENSE, reversal.kind)
+        assertEquals(20L, reversal.occurredAtEpochMs) // dated like the original
+        val check = repo.checkBalance(id)
+        assertEquals(2550L, check.storedMinor)
+        assertTrue(check.isConsistent)
+
+        val history = repo.observeEntries(id).first()
+        assertEquals(3, history.size)
+        val original = history.single { it.entry.id == groceries }
+        assertTrue(original.isReversed)
+        val rev = history.single { it.isReversal }
+        assertEquals("Groceries", rev.originalNote)
+        assertEquals("Food", rev.categoryName)
+    }
+
+    @Test fun reversedExpenseLowersExpensesNotRaisesIncome() = runBlocking {
+        val (id, groceries) = cashWithGroceries()
+        repo.reverseEntry(groceries, 30L)
+        val totals = repo.observeMonthTotals(id, 20L, java.time.ZoneOffset.UTC).first()
+        assertEquals(2550L, totals.incomeMinor)
+        assertEquals(0L, totals.expenseMinor)
+    }
+
+    @Test fun cannotReverseTwiceOrReverseAReversal() = runBlocking {
+        val (id, groceries) = cashWithGroceries()
+        val reversal = repo.reverseEntry(groceries, 30L)
+        try {
+            repo.reverseEntry(groceries, 40L)
+            fail("Second reversal should be rejected")
+        } catch (expected: IllegalArgumentException) {
+        }
+        try {
+            repo.reverseEntry(reversal.id, 40L)
+            fail("Reversing a reversal should be rejected")
+        } catch (expected: IllegalArgumentException) {
+        }
+        assertEquals(2550L, repo.checkBalance(id).storedMinor)
+        assertEquals(3, repo.observeEntries(id).first().size)
+    }
 }
