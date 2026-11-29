@@ -133,4 +133,36 @@ class LedgerMigrationTest {
             context.deleteDatabase(dbName)
         }
     }
+
+    @Test
+    fun migrate3To4_addsDisplayOptionOffByDefault() {
+        helper.createDatabase(dbName, 3).apply {
+            execSQL("INSERT INTO accounts VALUES ('cash', 'Cash', 'USD', 1525, 1, 4)")
+            execSQL("INSERT INTO accounts VALUES ('bank', 'Bank', 'EUR', 0, 1, 1)")
+            execSQL("INSERT INTO ledger_entries VALUES ('e1', 'cash', 'INCOME', 2550, 'USD', NULL, 'Salary', 2, 2, NULL)")
+            execSQL("INSERT INTO ledger_entries VALUES ('e2', 'cash', 'EXPENSE', -1025, 'USD', NULL, 'Groceries', 3, 3, NULL)")
+            close()
+        }
+        val migrated = helper.runMigrationsAndValidate(dbName, 4, true, MIGRATION_3_4)
+        migrated.query("SELECT COUNT(*), SUM(showInDefaultCurrency), SUM(balanceMinor) FROM accounts").use { c ->
+            c.moveToFirst()
+            assertEquals(2, c.getInt(0))
+            assertEquals(0, c.getInt(1))
+            assertEquals(1525L, c.getLong(2))
+        }
+        migrated.close()
+        InstrumentationRegistry.getInstrumentation().targetContext.deleteDatabase(dbName)
+    }
+
+    @Test
+    fun migrate1To4_fullPathValidates() {
+        helper.createDatabase(dbName, 1).apply {
+            execSQL("INSERT INTO accounts VALUES ('cash', 'Cash', 'USD', 1525, 1, 3)")
+            execSQL("INSERT INTO ledger_entries VALUES ('e1', 'cash', 2550, 'USD', 'Salary', 2, 2)")
+            execSQL("INSERT INTO ledger_entries VALUES ('e2', 'cash', -1025, 'USD', 'Groceries', 3, 3)")
+            close()
+        }
+        helper.runMigrationsAndValidate(dbName, 4, true, *LEDGER_MIGRATIONS).close()
+        InstrumentationRegistry.getInstrumentation().targetContext.deleteDatabase(dbName)
+    }
 }

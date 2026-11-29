@@ -1,6 +1,10 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <!-- Only used to download public exchange rates (rates/RatesRepository.kt). The ledger never goes online. -->
+    <uses-permission android:name="android.permission.INTERNET" />
+
     <application
         android:allowBackup="false"
+        android:usesCleartextTraffic="false"
         android:label="Flying Colors"
         android:theme="@style/Theme.FlyingColors">
         <activity

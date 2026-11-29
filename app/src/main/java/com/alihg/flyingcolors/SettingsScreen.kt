@@ -94,6 +94,8 @@ fun SettingsScreen(
                 }
             }
 
+            CurrencySettingsCard()
+
             BackupSection(repository)
 
             Card(modifier = Modifier.fillMaxWidth()) {

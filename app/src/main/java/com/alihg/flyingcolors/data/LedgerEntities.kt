@@ -1,5 +1,6 @@
 package com.alihg.flyingcolors.data
 
+import androidx.room.ColumnInfo
 import androidx.room.Entity
 import androidx.room.ForeignKey
 import androidx.room.Index
@@ -13,6 +14,12 @@ data class AccountEntity(
     val balanceMinor: Long = 0,
     val createdAtEpochMs: Long,
     val updatedAtEpochMs: Long,
+    /**
+     * For an account in a foreign currency: also show its balance converted to the app's default currency
+     * ("the account appears in both currencies"). Display-only; amounts stay in [currencyCode].
+     */
+    @ColumnInfo(defaultValue = "0")
+    val showInDefaultCurrency: Boolean = false,
 )
 
 /**

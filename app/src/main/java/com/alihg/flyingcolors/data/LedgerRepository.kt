@@ -47,7 +47,22 @@ class LedgerRepository(private val database: LedgerDatabase) {
         }
     }
 
-    suspend fun createAccount(name: String, currencyCode: String, nowEpochMs: Long) {
+    /** Turns "also show this account in the default currency" on or off. Display-only. */
+    suspend fun setShowInDefaultCurrency(accountId: String, show: Boolean, nowEpochMs: Long) {
+        database.withTransaction {
+            check(dao.setShowInDefaultCurrency(accountId, show, nowEpochMs) == 1) { "Account does not exist." }
+            dao.insertAuditEvent(
+                AuditEventEntity(UUID.randomUUID().toString(), accountId, "account_display_changed", 1, nowEpochMs),
+            )
+        }
+    }
+
+    suspend fun createAccount(
+        name: String,
+        currencyCode: String,
+        nowEpochMs: Long,
+        showInDefaultCurrency: Boolean = false,
+    ) {
         val cleanName = name.trim()
         val cleanCurrency = currencyCode.trim().uppercase()
         require(cleanName.isNotEmpty()) { "Account name is required." }
@@ -60,6 +75,7 @@ class LedgerRepository(private val database: LedgerDatabase) {
                 currencyCode = cleanCurrency,
                 createdAtEpochMs = nowEpochMs,
                 updatedAtEpochMs = nowEpochMs,
+                showInDefaultCurrency = showInDefaultCurrency,
             )
             dao.insertAccount(account)
             dao.insertAuditEvent(
@@ -252,6 +268,9 @@ private val knownCurrencyCodes: Set<String> by lazy {
         .map { it.currencyCode }
         .toSet() - setOf("XXX", "XTS", "XYZ")
 }
+
+/** All real ISO 4217 codes, sorted. */
+fun allCurrencyCodes(): List<String> = knownCurrencyCodes.sorted()
 
 /** True when [code] is a real ISO 4217 currency code, e.g. USD, EUR, EGP. */
 fun isValidCurrencyCode(code: String): Boolean = code in knownCurrencyCodes

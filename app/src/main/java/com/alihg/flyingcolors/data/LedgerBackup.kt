@@ -19,6 +19,9 @@ data class LedgerSnapshot(
 
 class InvalidBackupException(message: String) : Exception(message)
 
+/** Oldest backup schema that can still be restored into the current database. */
+const val OLDEST_RESTORABLE_SCHEMA = 3
+
 /**
  * Checks a snapshot before anything is replaced: references resolve, kinds and signs agree,
  * currencies match, reversals are well-formed, and every account's balance equals its entries.
@@ -30,7 +33,8 @@ fun LedgerSnapshot.validate() {
     if (schemaVersion > LEDGER_SCHEMA_VERSION) {
         throw InvalidBackupException("This backup was made by a newer version of Flying Colors. Update the app first.")
     }
-    if (schemaVersion != LEDGER_SCHEMA_VERSION) fail("it uses an older data format ($schemaVersion) that isn't supported yet.")
+    // v3 backups are still accepted: v4 only added an account display option (defaults to off).
+    if (schemaVersion < OLDEST_RESTORABLE_SCHEMA) fail("it uses an older data format ($schemaVersion) that isn't supported.")
 
     val accountsById = accounts.associateBy { it.id }
     if (accountsById.size != accounts.size) fail("duplicate accounts.")
@@ -84,6 +88,7 @@ object LedgerSnapshotJson {
                 JSONObject().put("id", a.id).put("name", a.name).put("currencyCode", a.currencyCode)
                     .put("balanceMinor", a.balanceMinor).put("createdAtEpochMs", a.createdAtEpochMs)
                     .put("updatedAtEpochMs", a.updatedAtEpochMs)
+                    .put("showInDefaultCurrency", a.showInDefaultCurrency)
             }))
             .put("categories", JSONArray(snapshot.categories.map { c ->
                 JSONObject().put("id", c.id).put("name", c.name).put("kind", c.kind.name)
@@ -117,6 +122,7 @@ object LedgerSnapshotJson {
                     id = o.getString("id"), name = o.getString("name"), currencyCode = o.getString("currencyCode"),
                     balanceMinor = o.getLong("balanceMinor"), createdAtEpochMs = o.getLong("createdAtEpochMs"),
                     updatedAtEpochMs = o.getLong("updatedAtEpochMs"),
+                    showInDefaultCurrency = o.optBoolean("showInDefaultCurrency", false), // absent in v3 backups
                 )
             },
             categories = root.getJSONArray("categories").objects().map { o ->

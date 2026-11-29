@@ -7,6 +7,7 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
 import org.junit.After
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Assert.fail
 import org.junit.Before
@@ -180,5 +181,14 @@ class LedgerRepositoryTest {
         }
         assertEquals(2550L, repo.checkBalance(id).storedMinor)
         assertEquals(3, repo.observeEntries(id).first().size)
+    }
+
+    @Test fun showInDefaultCurrencyIsStoredAndToggled() = runBlocking {
+        repo.createAccount("Bank", "EUR", 1L, showInDefaultCurrency = true)
+        val bank = onlyAccount()
+        assertTrue(bank.showInDefaultCurrency)
+        repo.setShowInDefaultCurrency(bank.id, false, 2L)
+        assertFalse(onlyAccount().showInDefaultCurrency)
+        assertEquals(0L, repo.checkBalance(bank.id).storedMinor) // display option never touches money
     }
 }

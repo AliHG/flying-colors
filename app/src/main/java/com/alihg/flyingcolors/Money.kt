@@ -43,7 +43,13 @@ fun formatMoney(amountMinor: Long, currencyCode: String): String {
         minimumFractionDigits = digits
         maximumFractionDigits = digits
     }
-    return format.format(BigDecimal.valueOf(amountMinor, digits))
+    val text = format.format(BigDecimal.valueOf(amountMinor, digits))
+    // Locales without a symbol for the currency print the bare code ("EGP836.04"); add a non-breaking space (U+00A0).
+    return if (text.startsWith(currencyCode) && text.getOrNull(currencyCode.length)?.isDigit() == true) {
+        currencyCode + " " + text.substring(currencyCode.length)
+    } else {
+        text
+    }
 }
 
 /** Like [formatMoney] but always shows the sign, e.g. "+$25.50" / "−$10.25". */
@@ -56,5 +62,6 @@ fun formatSignedMoney(amountMinor: Long, currencyCode: String): String {
     return sign + formatMoney(kotlin.math.abs(amountMinor), currencyCode)
 }
 
-private fun fractionDigits(currencyCode: String): Int =
+/** Decimal places a currency uses (USD 2, JPY 0, KWD 3); 2 if unknown. */
+fun fractionDigits(currencyCode: String): Int =
     runCatching { Currency.getInstance(currencyCode).defaultFractionDigits }.getOrDefault(2).coerceAtLeast(0)

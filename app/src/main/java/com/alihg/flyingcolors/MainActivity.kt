@@ -8,6 +8,7 @@ import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.fragment.app.FragmentActivity
+import com.alihg.flyingcolors.rates.RatesSession
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.compose.foundation.isSystemInDarkTheme
@@ -89,6 +90,7 @@ class MainActivity : FragmentActivity() {
         locked = !AppLockSession.unlocked
         applySecureFlag()
         LedgerSession.start(this)
+        RatesSession.start(this) // display-only exchange rates; the ledger never waits for these
         setContent { Root() }
     }
 
@@ -234,10 +236,7 @@ private fun FlyingColorsApp(
                 contentPadding = PaddingValues(16.dp),
                 verticalArrangement = Arrangement.spacedBy(12.dp),
             ) {
-                item {
-                    Text("Local-first ledger", style = MaterialTheme.typography.titleLarge)
-                    Text("Encrypted local data. Currency rates and backup come next.")
-                }
+                item { TotalCard(accountList) }
                 items(accountList, key = { it.id }) { account ->
                     AccountCard(
                         account,
@@ -260,9 +259,10 @@ private fun FlyingColorsApp(
             AddAccountDialog(
                 existingNames = accountList.map { it.name.lowercase() }.toSet(),
                 onDismiss = { showAddAccount = false },
-                onCreate = { name, currency ->
+                defaultCurrency = RatesSession.state.value.mainCurrency,
+                onCreate = { name, currency, showInDefault ->
                     withContext(Dispatchers.IO) {
-                        repository.createAccount(name, currency, System.currentTimeMillis())
+                        repository.createAccount(name, currency, System.currentTimeMillis(), showInDefault)
                     }
                     showAddAccount = false
                 },
@@ -300,10 +300,12 @@ private fun FlyingColorsApp(
 private fun AddAccountDialog(
     existingNames: Set<String>,
     onDismiss: () -> Unit,
-    onCreate: suspend (name: String, currencyCode: String) -> Unit,
+    defaultCurrency: String,
+    onCreate: suspend (name: String, currencyCode: String, showInDefault: Boolean) -> Unit,
 ) {
     var name by remember { mutableStateOf("") }
-    var currency by remember { mutableStateOf("USD") }
+    var currency by remember { mutableStateOf(defaultCurrency) }
+    var showInDefault by remember { mutableStateOf(false) }
     var saving by remember { mutableStateOf(false) }
     var saveError by remember { mutableStateOf<String?>(null) }
     val scope = rememberCoroutineScope()
@@ -314,13 +316,7 @@ private fun AddAccountDialog(
         trimmedName.lowercase() in existingNames -> "You already have an account with this name."
         else -> null
     }
-    val currencyError = when {
-        currency.length < 3 -> null
-        !isValidCurrencyCode(currency) -> "Unknown currency code."
-        else -> null
-    }
-    val canSave = !saving && trimmedName.isNotEmpty() && nameError == null &&
-        currency.length == 3 && currencyError == null
+    val canSave = !saving && trimmedName.isNotEmpty() && nameError == null && isValidCurrencyCode(currency)
 
     AlertDialog(
         onDismissRequest = { if (!saving) onDismiss() },
@@ -338,21 +334,13 @@ private fun AddAccountDialog(
                     keyboardOptions = KeyboardOptions(capitalization = KeyboardCapitalization.Words),
                     modifier = Modifier.fillMaxWidth().testTag("account_name"),
                 )
-                OutlinedTextField(
-                    value = currency,
-                    onValueChange = { input ->
-                        currency = input.filter { it.isLetter() }.uppercase().take(3)
-                        saveError = null
-                    },
-                    label = { Text("Currency") },
-                    singleLine = true,
-                    isError = currencyError != null,
-                    supportingText = {
-                        Text(currencyError ?: "3-letter code, e.g. USD, EUR, EGP, SAR")
-                    },
-                    keyboardOptions = KeyboardOptions(capitalization = KeyboardCapitalization.Characters),
-                    modifier = Modifier.fillMaxWidth().testTag("account_currency"),
+                CurrencyPicker(
+                    selected = currency,
+                    onSelected = { currency = it; saveError = null },
+                    label = "Currency",
+                    tag = "account_currency",
                 )
+                ShowInDefaultCurrencyRow(currency, showInDefault) { showInDefault = it }
                 saveError?.let {
                     Text(it, color = MaterialTheme.colorScheme.error)
                 }
@@ -365,7 +353,7 @@ private fun AddAccountDialog(
                     saving = true
                     scope.launch {
                         try {
-                            onCreate(trimmedName, currency)
+                            onCreate(trimmedName, currency, showInDefault && currency != defaultCurrency)
                         } catch (e: Exception) {
                             saveError = e.message ?: "Couldn't save the account."
                             saving = false
@@ -387,6 +375,7 @@ private fun AccountCard(account: AccountEntity, onOpen: () -> Unit, onRecordTran
         Column(modifier = Modifier.padding(16.dp)) {
             Text(account.name, style = MaterialTheme.typography.titleMedium)
             Text(formatMoney(account.balanceMinor, account.currencyCode))
+            if (account.showInDefaultCurrency) MainEquivalent(account.balanceMinor, account.currencyCode)
             Button(
                 onClick = onRecordTransaction,
                 modifier = Modifier.padding(top = 12.dp).testTag("record_transaction_${account.id}"),

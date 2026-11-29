@@ -130,4 +130,39 @@ class LedgerBackupTest {
         val snapshot = source.exportSnapshot(123L)
         assertEquals(snapshot, LedgerSnapshotJson.decode(LedgerSnapshotJson.encode(snapshot)))
     }
+
+    @Test fun v3BackupStillRestores() = runBlocking {
+        buildSourceLedger()
+        sourceDb.ledgerDao().accounts().first { it.name == "Bank" }.let {
+            source.setShowInDefaultCurrency(it.id, true, 50L)
+        }
+        // Rewrite today's JSON as a v3 backup: schemaVersion 3 and no showInDefaultCurrency field.
+        val json = org.json.JSONObject(
+            java.util.zip.GZIPInputStream(LedgerSnapshotJson.encode(source.exportSnapshot(100L)).inputStream())
+                .use { it.readBytes() }.toString(Charsets.UTF_8),
+        )
+        json.put("schemaVersion", 3)
+        val accounts = json.getJSONArray("accounts")
+        for (i in 0 until accounts.length()) accounts.getJSONObject(i).remove("showInDefaultCurrency")
+        val v3Bytes = java.io.ByteArrayOutputStream().also { out ->
+            java.util.zip.GZIPOutputStream(out).use { it.write(json.toString().toByteArray()) }
+        }.toByteArray()
+
+        val snapshot = LedgerSnapshotJson.decode(v3Bytes)
+        assertEquals(3, snapshot.schemaVersion)
+        restoreInto.replaceWith(snapshot, 200L)
+        val restored = targetDb.ledgerDao().accounts()
+        assertEquals(setOf("Cash", "Bank"), restored.map { it.name }.toSet())
+        assertTrue(restored.none { it.showInDefaultCurrency }) // option absent in v3 -> off
+        for (account in restored) assertTrue(restoreInto.checkBalance(account.id).isConsistent)
+    }
+
+    @Test fun displayOptionSurvivesBackup() = runBlocking {
+        buildSourceLedger()
+        val bank = sourceDb.ledgerDao().accounts().first { it.name == "Bank" }
+        source.setShowInDefaultCurrency(bank.id, true, 50L)
+        val file = LedgerBackupManager(context, source).createBackup(password, 100L)
+        restoreInto.replaceWith(LedgerBackupManager(context, restoreInto).readBackup(file, password), 200L)
+        assertTrue(targetDb.ledgerDao().accounts().first { it.name == "Bank" }.showInDefaultCurrency)
+    }
 }

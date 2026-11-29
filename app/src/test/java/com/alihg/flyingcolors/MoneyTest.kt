@@ -42,4 +42,11 @@ class MoneyTest {
         assert(formatSignedMoney(2550, "USD").startsWith("+"))
         assert(formatSignedMoney(-1025, "USD").startsWith("−"))
     }
+
+    @Test fun currencyCodeIsNeverGluedToDigits() {
+        for (code in listOf("EGP", "SAR", "AED", "USD", "EUR")) {
+            val text = formatMoney(83604, code)
+            assert(!Regex("""[A-Z]{3}[0-9]""").containsMatchIn(text)) { "Glued: $text" }
+        }
+    }
 }

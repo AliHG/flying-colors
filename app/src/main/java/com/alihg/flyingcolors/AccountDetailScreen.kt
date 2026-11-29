@@ -79,6 +79,7 @@ fun AccountDetailScreen(
     // Re-check the ledger invariant whenever the balance changes.
     var balanceCheck by remember(accountId) { mutableStateOf<BalanceCheck?>(null) }
     var selectedEntryId by remember(accountId) { mutableStateOf<String?>(null) }
+    val detailScope = rememberCoroutineScope()
     LaunchedEffect(accountId, account?.balanceMinor) {
         if (account != null) {
             balanceCheck = withContext(Dispatchers.IO) { repository.checkBalance(accountId) }
@@ -103,7 +104,20 @@ fun AccountDetailScreen(
             contentPadding = PaddingValues(16.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
-            item { SummaryCard(current, monthTotals, onRecordTransaction = { onRecordTransaction(current) }) }
+            item {
+                SummaryCard(
+                    current,
+                    monthTotals,
+                    onRecordTransaction = { onRecordTransaction(current) },
+                    onShowInDefaultChange = { show ->
+                        detailScope.launch {
+                            withContext(Dispatchers.IO) {
+                                repository.setShowInDefaultCurrency(accountId, show, System.currentTimeMillis())
+                            }
+                        }
+                    },
+                )
+            }
 
             balanceCheck?.takeIf { !it.isConsistent }?.let { check ->
                 item { BalanceMismatchCard(check, current.currencyCode) }
@@ -162,7 +176,12 @@ fun AccountDetailScreen(
 }
 
 @Composable
-private fun SummaryCard(account: AccountEntity, month: PeriodTotals, onRecordTransaction: () -> Unit) {
+private fun SummaryCard(
+    account: AccountEntity,
+    month: PeriodTotals,
+    onRecordTransaction: () -> Unit,
+    onShowInDefaultChange: (Boolean) -> Unit,
+) {
     Card(modifier = Modifier.fillMaxWidth()) {
         Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
             Text("Balance", style = MaterialTheme.typography.labelLarge)
@@ -171,6 +190,8 @@ private fun SummaryCard(account: AccountEntity, month: PeriodTotals, onRecordTra
                 style = MaterialTheme.typography.headlineMedium,
                 modifier = Modifier.testTag("detail_balance"),
             )
+            if (account.showInDefaultCurrency) MainEquivalent(account.balanceMinor, account.currencyCode)
+            ShowInDefaultCurrencyRow(account.currencyCode, account.showInDefaultCurrency, onShowInDefaultChange)
             Spacer(Modifier.padding(top = 8.dp))
             Text("This month", style = MaterialTheme.typography.labelLarge)
             TotalsRow("Income", formatMoney(month.incomeMinor, account.currencyCode), incomeColor())

@@ -8,7 +8,7 @@ import androidx.room.Query
 import androidx.room.RoomDatabase
 
 /** Current schema version. Backups record it so a restore can check compatibility. */
-const val LEDGER_SCHEMA_VERSION = 3
+const val LEDGER_SCHEMA_VERSION = 4
 
 @Database(
     entities = [AccountEntity::class, CategoryEntity::class, LedgerEntryEntity::class, AuditEventEntity::class],
@@ -108,6 +108,9 @@ interface LedgerDao {
 
     @Insert(onConflict = OnConflictStrategy.ABORT)
     suspend fun insertAuditEvent(event: AuditEventEntity)
+
+    @Query("UPDATE accounts SET showInDefaultCurrency = :show, updatedAtEpochMs = :nowEpochMs WHERE id = :accountId")
+    suspend fun setShowInDefaultCurrency(accountId: String, show: Boolean, nowEpochMs: Long): Int
 
     @Query("UPDATE accounts SET balanceMinor = balanceMinor + :deltaMinor, updatedAtEpochMs = :updatedAtEpochMs WHERE id = :accountId")
     suspend fun applyBalanceDelta(accountId: String, deltaMinor: Long, updatedAtEpochMs: Long): Int
