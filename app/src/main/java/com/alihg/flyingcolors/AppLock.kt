@@ -31,6 +31,9 @@ object AppLockPolicy {
 object AppLockSession {
     var unlocked: Boolean = false
     var backgroundedAtMs: Long? = null
+
+    /** True while the app has sent the user to system UI on purpose (e.g. the backup file picker). */
+    var inSystemPicker: Boolean = false
 }
 
 /** Whether the app lock is on. Not secret, so plain preferences are fine. Off by default. */

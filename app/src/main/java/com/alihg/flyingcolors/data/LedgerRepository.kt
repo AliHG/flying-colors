@@ -76,6 +76,44 @@ class LedgerRepository(private val database: LedgerDatabase) {
 
     fun observeCategories(kind: EntryKind): Flow<List<CategoryEntity>> = dao.observeCategories(kind)
 
+    /** A consistent copy of the whole ledger (read in one transaction), for backups. */
+    suspend fun exportSnapshot(nowEpochMs: Long): LedgerSnapshot = database.withTransaction {
+        LedgerSnapshot(
+            schemaVersion = LEDGER_SCHEMA_VERSION,
+            createdAtEpochMs = nowEpochMs,
+            accounts = dao.accounts(),
+            categories = dao.allCategories(),
+            entries = dao.allEntries(),
+            auditEvents = dao.allAuditEvents(),
+        )
+    }
+
+    /**
+     * Replaces the entire ledger with [snapshot], all or nothing. The snapshot is validated first;
+     * if anything fails, the transaction rolls back and the current ledger is untouched.
+     */
+    suspend fun replaceWith(snapshot: LedgerSnapshot, nowEpochMs: Long) {
+        snapshot.validate()
+        database.withTransaction {
+            dao.deleteAllAuditEvents()
+            dao.deleteAllReversals()
+            dao.deleteAllEntries()
+            dao.deleteAllCategories()
+            dao.deleteAllAccounts()
+
+            dao.insertAccounts(snapshot.accounts)
+            dao.insertCategories(snapshot.categories)
+            // Originals before reversals, which reference them.
+            val (reversals, originals) = snapshot.entries.partition { it.reversesEntryId != null }
+            dao.insertEntries(originals)
+            dao.insertEntries(reversals)
+            dao.insertAuditEvents(snapshot.auditEvents)
+            dao.insertAuditEvent(
+                AuditEventEntity(UUID.randomUUID().toString(), "ledger", "ledger_restored", 1, nowEpochMs),
+            )
+        }
+    }
+
     /** Seeds a starter set of categories only when there are none at all (fresh install or just migrated). */
     suspend fun ensureDefaultCategories(nowEpochMs: Long) {
         database.withTransaction {

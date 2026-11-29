@@ -7,9 +7,12 @@ import androidx.room.OnConflictStrategy
 import androidx.room.Query
 import androidx.room.RoomDatabase
 
+/** Current schema version. Backups record it so a restore can check compatibility. */
+const val LEDGER_SCHEMA_VERSION = 3
+
 @Database(
     entities = [AccountEntity::class, CategoryEntity::class, LedgerEntryEntity::class, AuditEventEntity::class],
-    version = 3,
+    version = LEDGER_SCHEMA_VERSION,
     exportSchema = true,
 )
 abstract class LedgerDatabase : RoomDatabase() {
@@ -108,4 +111,43 @@ interface LedgerDao {
 
     @Query("UPDATE accounts SET balanceMinor = balanceMinor + :deltaMinor, updatedAtEpochMs = :updatedAtEpochMs WHERE id = :accountId")
     suspend fun applyBalanceDelta(accountId: String, deltaMinor: Long, updatedAtEpochMs: Long): Int
+
+    // --- Backup export / restore (whole-ledger operations, always called inside one transaction) ---
+
+    @Query("SELECT * FROM categories ORDER BY id")
+    suspend fun allCategories(): List<CategoryEntity>
+
+    @Query("SELECT * FROM ledger_entries ORDER BY createdAtEpochMs, id")
+    suspend fun allEntries(): List<LedgerEntryEntity>
+
+    @Query("SELECT * FROM audit_events ORDER BY createdAtEpochMs, id")
+    suspend fun allAuditEvents(): List<AuditEventEntity>
+
+    @Query("DELETE FROM audit_events")
+    suspend fun deleteAllAuditEvents()
+
+    /** Reversals first: they reference other entries (ON DELETE RESTRICT). */
+    @Query("DELETE FROM ledger_entries WHERE reversesEntryId IS NOT NULL")
+    suspend fun deleteAllReversals()
+
+    @Query("DELETE FROM ledger_entries")
+    suspend fun deleteAllEntries()
+
+    @Query("DELETE FROM categories")
+    suspend fun deleteAllCategories()
+
+    @Query("DELETE FROM accounts")
+    suspend fun deleteAllAccounts()
+
+    @Insert(onConflict = OnConflictStrategy.ABORT)
+    suspend fun insertAccounts(accounts: List<AccountEntity>)
+
+    @Insert(onConflict = OnConflictStrategy.ABORT)
+    suspend fun insertCategories(categories: List<CategoryEntity>)
+
+    @Insert(onConflict = OnConflictStrategy.ABORT)
+    suspend fun insertEntries(entries: List<LedgerEntryEntity>)
+
+    @Insert(onConflict = OnConflictStrategy.ABORT)
+    suspend fun insertAuditEvents(events: List<AuditEventEntity>)
 }

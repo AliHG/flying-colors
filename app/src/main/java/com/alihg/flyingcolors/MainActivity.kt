@@ -104,7 +104,7 @@ class MainActivity : FragmentActivity() {
 
     override fun onStop() {
         super.onStop()
-        if (!isChangingConfigurations && !prompting) {
+        if (!isChangingConfigurations && !prompting && !AppLockSession.inSystemPicker) {
             AppLockSession.backgroundedAtMs = SystemClock.elapsedRealtime()
         }
     }
@@ -203,6 +203,7 @@ private fun FlyingColorsApp(
         val detailId = openAccountId
         if (showSettings) {
             SettingsScreen(
+                repository = repository,
                 lockEnabled = lockEnabled,
                 lockAvailable = lockAvailable,
                 lockMessage = lockMessage,

@@ -1,0 +1,133 @@
+package com.alihg.flyingcolors.data
+
+import android.content.Context
+import android.content.ContextWrapper
+import androidx.room.Room
+import androidx.test.ext.junit.runners.AndroidJUnit4
+import androidx.test.platform.app.InstrumentationRegistry
+import kotlinx.coroutines.runBlocking
+import org.junit.After
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
+import org.junit.Assert.fail
+import org.junit.Before
+import org.junit.Test
+import org.junit.runner.RunWith
+import java.io.File
+
+/**
+ * Backup -> restore round trips between two throwaway in-memory ledgers.
+ * Safety copies go to a temporary folder, never the app's real storage.
+ */
+@RunWith(AndroidJUnit4::class)
+class LedgerBackupTest {
+    private val target = InstrumentationRegistry.getInstrumentation().targetContext
+    private val tempDir = File(target.cacheDir, "backup-test")
+    private val context: Context = object : ContextWrapper(target) {
+        override fun getFilesDir(): File = tempDir
+    }
+    private val password = "correct horse battery".toCharArray()
+
+    private lateinit var sourceDb: LedgerDatabase
+    private lateinit var targetDb: LedgerDatabase
+    private lateinit var source: LedgerRepository
+    private lateinit var restoreInto: LedgerRepository
+
+    private fun memoryDb() = Room.inMemoryDatabaseBuilder(target, LedgerDatabase::class.java).build()
+
+    @Before fun setUp() {
+        tempDir.deleteRecursively()
+        sourceDb = memoryDb(); targetDb = memoryDb()
+        source = LedgerRepository(sourceDb); restoreInto = LedgerRepository(targetDb)
+    }
+
+    @After fun tearDown() {
+        sourceDb.close(); targetDb.close()
+        tempDir.deleteRecursively()
+    }
+
+    /** Mirrors the phone: Cash with salary, groceries, a reversed expense; an empty EUR account. */
+    private fun buildSourceLedger(): Unit = runBlocking {
+        source.createAccount("Cash", "USD", 1L)
+        source.createAccount("Bank", "EUR", 1L)
+        source.ensureDefaultCategories(1L)
+        val cash = sourceDb.ledgerDao().accounts().first { it.name == "Cash" }.id
+        val food = sourceDb.ledgerDao().allCategories().first { it.name == "Food & groceries" }.id
+        source.recordEntry(cash, EntryKind.INCOME, 2550, "USD", null, "Salary", 10L)
+        source.recordEntry(cash, EntryKind.EXPENSE, 1025, "USD", food, "Groceries", 20L)
+        source.recordEntry(cash, EntryKind.EXPENSE, 100, "USD", null, "hh", 30L)
+        val hh = sourceDb.ledgerDao().allEntries().first { it.note == "hh" }.id
+        source.reverseEntry(hh, 40L)
+    }
+
+    private fun normalized(s: LedgerSnapshot) = s.copy(createdAtEpochMs = 0)
+
+    @Test fun backupRestoresExactlyOnAnotherLedger() = runBlocking {
+        buildSourceLedger()
+        val file = LedgerBackupManager(context, source).createBackup(password, 100L)
+
+        val snapshot = LedgerBackupManager(context, restoreInto).readBackup(file, password)
+        restoreInto.replaceWith(snapshot, 200L)
+
+        val original = source.exportSnapshot(0)
+        val restored = restoreInto.exportSnapshot(0)
+        assertEquals(normalized(original).accounts, normalized(restored).accounts)
+        assertEquals(original.categories, restored.categories)
+        assertEquals(original.entries.sortedBy { it.id }, restored.entries.sortedBy { it.id })
+        // All original audit events, plus one "ledger_restored".
+        assertEquals(original.auditEvents.size + 1, restored.auditEvents.size)
+        for (account in restored.accounts) assertTrue(restoreInto.checkBalance(account.id).isConsistent)
+        val cash = restored.accounts.first { it.name == "Cash" }
+        assertEquals(1525L, cash.balanceMinor)
+    }
+
+    @Test fun restoreReplacesExistingDataAndKeepsSafetyCopy() = runBlocking {
+        buildSourceLedger()
+        val file = LedgerBackupManager(context, source).createBackup(password, 100L)
+
+        restoreInto.createAccount("Old wallet", "GBP", 1L)
+        val manager = LedgerBackupManager(context, restoreInto)
+        val safety = manager.restore(manager.readBackup(file, password), password, 300L)
+
+        assertEquals(setOf("Cash", "Bank"), targetDb.ledgerDao().accounts().map { it.name }.toSet())
+        assertTrue(safety.exists())
+        // The safety copy holds the replaced ledger and opens with the same password.
+        val previous = manager.readBackup(safety.readBytes(), password)
+        assertEquals(listOf("Old wallet"), previous.accounts.map { it.name })
+    }
+
+    @Test fun wrongPasswordLeavesLedgerUntouched() = runBlocking {
+        buildSourceLedger()
+        val file = LedgerBackupManager(context, source).createBackup(password, 100L)
+        restoreInto.createAccount("Keep me", "USD", 1L)
+        try {
+            LedgerBackupManager(context, restoreInto).readBackup(file, "not the password".toCharArray())
+            fail("Wrong password should be rejected")
+        } catch (expected: BackupCrypto.WrongPasswordException) {
+        }
+        assertEquals(listOf("Keep me"), targetDb.ledgerDao().accounts().map { it.name })
+    }
+
+    @Test fun inconsistentBackupIsRefusedAndNothingChanges() = runBlocking {
+        buildSourceLedger()
+        val good = source.exportSnapshot(100L)
+        val badBalance = good.copy(accounts = good.accounts.map { it.copy(balanceMinor = it.balanceMinor + 1) })
+        val missingOriginal = good.copy(entries = good.entries.filter { it.note != "hh" })
+
+        restoreInto.createAccount("Keep me", "USD", 1L)
+        for (bad in listOf(badBalance, missingOriginal)) {
+            try {
+                restoreInto.replaceWith(bad, 200L)
+                fail("Inconsistent backup should be refused")
+            } catch (expected: InvalidBackupException) {
+            }
+        }
+        assertEquals(listOf("Keep me"), targetDb.ledgerDao().accounts().map { it.name })
+    }
+
+    @Test fun jsonRoundTripKeepsEveryField() = runBlocking {
+        buildSourceLedger()
+        val snapshot = source.exportSnapshot(123L)
+        assertEquals(snapshot, LedgerSnapshotJson.decode(LedgerSnapshotJson.encode(snapshot)))
+    }
+}

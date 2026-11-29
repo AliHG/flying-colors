@@ -27,10 +27,12 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.dp
+import com.alihg.flyingcolors.data.LedgerRepository
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun SettingsScreen(
+    repository: LedgerRepository,
     lockEnabled: Boolean,
     lockAvailable: Boolean,
     lockMessage: String?,
@@ -92,6 +94,8 @@ fun SettingsScreen(
                 }
             }
 
+            BackupSection(repository)
+
             Card(modifier = Modifier.fillMaxWidth()) {
                 Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Text("Your data", style = MaterialTheme.typography.titleMedium)
@@ -101,10 +105,9 @@ fun SettingsScreen(
                         style = MaterialTheme.typography.bodyMedium,
                     )
                     Text(
-                        "There's no backup yet. If you uninstall the app, clear its data or lose this phone, " +
-                            "your ledger can't be recovered.",
+                        "If you uninstall the app, clear its data or lose this phone, only a backup file can " +
+                            "bring your ledger back.",
                         style = MaterialTheme.typography.bodyMedium,
-                        color = MaterialTheme.colorScheme.error,
                     )
                 }
             }

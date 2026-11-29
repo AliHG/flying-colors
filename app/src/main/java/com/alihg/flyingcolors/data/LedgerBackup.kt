@@ -1,0 +1,153 @@
+package com.alihg.flyingcolors.data
+
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.ByteArrayInputStream
+import java.io.ByteArrayOutputStream
+import java.util.zip.GZIPInputStream
+import java.util.zip.GZIPOutputStream
+
+/** Everything in the ledger, as plain data. What goes inside an encrypted backup file. */
+data class LedgerSnapshot(
+    val schemaVersion: Int,
+    val createdAtEpochMs: Long,
+    val accounts: List<AccountEntity>,
+    val categories: List<CategoryEntity>,
+    val entries: List<LedgerEntryEntity>,
+    val auditEvents: List<AuditEventEntity>,
+)
+
+class InvalidBackupException(message: String) : Exception(message)
+
+/**
+ * Checks a snapshot before anything is replaced: references resolve, kinds and signs agree,
+ * currencies match, reversals are well-formed, and every account's balance equals its entries.
+ * A backup that fails any of these is refused, so a damaged or hand-edited file can't corrupt the ledger.
+ */
+fun LedgerSnapshot.validate() {
+    fun fail(message: String): Nothing = throw InvalidBackupException("This backup can't be restored: $message")
+
+    if (schemaVersion > LEDGER_SCHEMA_VERSION) {
+        throw InvalidBackupException("This backup was made by a newer version of Flying Colors. Update the app first.")
+    }
+    if (schemaVersion != LEDGER_SCHEMA_VERSION) fail("it uses an older data format ($schemaVersion) that isn't supported yet.")
+
+    val accountsById = accounts.associateBy { it.id }
+    if (accountsById.size != accounts.size) fail("duplicate accounts.")
+    val categoriesById = categories.associateBy { it.id }
+    if (categoriesById.size != categories.size) fail("duplicate categories.")
+    if (categories.map { it.kind to it.name }.toSet().size != categories.size) fail("duplicate category names.")
+    val entriesById = entries.associateBy { it.id }
+    if (entriesById.size != entries.size) fail("duplicate entries.")
+
+    val reversed = mutableSetOf<String>()
+    for (entry in entries) {
+        val account = accountsById[entry.accountId] ?: fail("an entry belongs to a missing account.")
+        if (entry.currencyCode != account.currencyCode) fail("an entry's currency doesn't match its account.")
+        entry.categoryId?.let { id ->
+            val category = categoriesById[id] ?: fail("an entry uses a missing category.")
+            if (category.kind != entry.kind) fail("an entry's category is the wrong type.")
+        }
+        if (entry.amountMinor == 0L) fail("an entry has a zero amount.")
+        val reversesId = entry.reversesEntryId
+        if (reversesId == null) {
+            val signOk = (entry.kind == EntryKind.INCOME) == (entry.amountMinor > 0)
+            if (!signOk) fail("an entry's amount doesn't match its type.")
+        } else {
+            val original = entriesById[reversesId] ?: fail("a reversal points to a missing entry.")
+            if (original.reversesEntryId != null) fail("a reversal reverses another reversal.")
+            if (original.amountMinor != -entry.amountMinor || original.accountId != entry.accountId ||
+                original.kind != entry.kind
+            ) {
+                fail("a reversal doesn't match its original entry.")
+            }
+            if (!reversed.add(reversesId)) fail("an entry is reversed twice.")
+        }
+    }
+
+    val sums = entries.groupBy { it.accountId }.mapValues { (_, list) -> list.sumOf { it.amountMinor } }
+    for (account in accounts) {
+        if (account.balanceMinor != (sums[account.id] ?: 0L)) fail("the balance of \"${account.name}\" doesn't match its entries.")
+    }
+}
+
+/** Gzipped JSON encoding of a [LedgerSnapshot]. Field names mirror the database columns. */
+object LedgerSnapshotJson {
+    private const val FORMAT = "flying-colors-ledger"
+
+    fun encode(snapshot: LedgerSnapshot): ByteArray {
+        val root = JSONObject()
+            .put("format", FORMAT)
+            .put("schemaVersion", snapshot.schemaVersion)
+            .put("createdAtEpochMs", snapshot.createdAtEpochMs)
+            .put("accounts", JSONArray(snapshot.accounts.map { a ->
+                JSONObject().put("id", a.id).put("name", a.name).put("currencyCode", a.currencyCode)
+                    .put("balanceMinor", a.balanceMinor).put("createdAtEpochMs", a.createdAtEpochMs)
+                    .put("updatedAtEpochMs", a.updatedAtEpochMs)
+            }))
+            .put("categories", JSONArray(snapshot.categories.map { c ->
+                JSONObject().put("id", c.id).put("name", c.name).put("kind", c.kind.name)
+                    .put("createdAtEpochMs", c.createdAtEpochMs)
+            }))
+            .put("entries", JSONArray(snapshot.entries.map { e ->
+                JSONObject().put("id", e.id).put("accountId", e.accountId).put("kind", e.kind.name)
+                    .put("amountMinor", e.amountMinor).put("currencyCode", e.currencyCode)
+                    .put("categoryId", e.categoryId ?: JSONObject.NULL).put("note", e.note)
+                    .put("occurredAtEpochMs", e.occurredAtEpochMs).put("createdAtEpochMs", e.createdAtEpochMs)
+                    .put("reversesEntryId", e.reversesEntryId ?: JSONObject.NULL)
+            }))
+            .put("auditEvents", JSONArray(snapshot.auditEvents.map { a ->
+                JSONObject().put("id", a.id).put("aggregateId", a.aggregateId).put("eventType", a.eventType)
+                    .put("payloadVersion", a.payloadVersion).put("createdAtEpochMs", a.createdAtEpochMs)
+            }))
+        val out = ByteArrayOutputStream()
+        GZIPOutputStream(out).use { it.write(root.toString().toByteArray(Charsets.UTF_8)) }
+        return out.toByteArray()
+    }
+
+    fun decode(bytes: ByteArray): LedgerSnapshot = try {
+        val text = GZIPInputStream(ByteArrayInputStream(bytes)).use { it.readBytes() }.toString(Charsets.UTF_8)
+        val root = JSONObject(text)
+        if (root.getString("format") != FORMAT) throw InvalidBackupException("This file isn't a Flying Colors backup.")
+        LedgerSnapshot(
+            schemaVersion = root.getInt("schemaVersion"),
+            createdAtEpochMs = root.getLong("createdAtEpochMs"),
+            accounts = root.getJSONArray("accounts").objects().map { o ->
+                AccountEntity(
+                    id = o.getString("id"), name = o.getString("name"), currencyCode = o.getString("currencyCode"),
+                    balanceMinor = o.getLong("balanceMinor"), createdAtEpochMs = o.getLong("createdAtEpochMs"),
+                    updatedAtEpochMs = o.getLong("updatedAtEpochMs"),
+                )
+            },
+            categories = root.getJSONArray("categories").objects().map { o ->
+                CategoryEntity(
+                    id = o.getString("id"), name = o.getString("name"), kind = EntryKind.valueOf(o.getString("kind")),
+                    createdAtEpochMs = o.getLong("createdAtEpochMs"),
+                )
+            },
+            entries = root.getJSONArray("entries").objects().map { o ->
+                LedgerEntryEntity(
+                    id = o.getString("id"), accountId = o.getString("accountId"),
+                    kind = EntryKind.valueOf(o.getString("kind")), amountMinor = o.getLong("amountMinor"),
+                    currencyCode = o.getString("currencyCode"), categoryId = o.nullableString("categoryId"),
+                    note = o.getString("note"), occurredAtEpochMs = o.getLong("occurredAtEpochMs"),
+                    createdAtEpochMs = o.getLong("createdAtEpochMs"), reversesEntryId = o.nullableString("reversesEntryId"),
+                )
+            },
+            auditEvents = root.getJSONArray("auditEvents").objects().map { o ->
+                AuditEventEntity(
+                    id = o.getString("id"), aggregateId = o.getString("aggregateId"), eventType = o.getString("eventType"),
+                    payloadVersion = o.getInt("payloadVersion"), createdAtEpochMs = o.getLong("createdAtEpochMs"),
+                )
+            },
+        )
+    } catch (e: InvalidBackupException) {
+        throw e
+    } catch (e: Exception) {
+        throw InvalidBackupException("This backup file is damaged and can't be read.")
+    }
+
+    private fun JSONArray.objects(): List<JSONObject> = (0 until length()).map { getJSONObject(it) }
+
+    private fun JSONObject.nullableString(key: String): String? = if (isNull(key)) null else getString(key)
+}

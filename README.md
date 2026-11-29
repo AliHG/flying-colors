@@ -1,11 +1,27 @@
 # Flying Colors
 
-Native Android replacement foundation for the investigated accounting app.
+A local-first personal ledger for Android.
 
 - Package/application ID: `com.alihg.flyingcolors`
-- Local-first encrypted SQLCipher/Room ledger
-- Atomic account, ledger-entry, balance, and audit writes
+- Encrypted SQLCipher/Room database; key held by the Android Keystore
+- Accounts, categories, income/expense entries, and reversals (posted entries are never edited or deleted)
+- Every write (entry, balance change, audit event) happens in one database transaction
+- Optional app lock (fingerprint, face or screen lock)
+- Password-encrypted backup and restore through the system file picker
 - No SMS, telemetry/logging, joint accounting, or general network features
-- Currency rates and user-controlled backup are planned as separate follow-up modules
 
-Open this folder in Android Studio. The workspace does not include a Gradle wrapper or Android SDK installation, so dependency resolution and device build verification still need to be performed in an Android development environment.
+## TODO
+
+- **Built-in Google Drive backup** (Google sign-in + Drive upload). Deferred for now. Backups can already be saved to Google Drive by choosing it in the file picker's save screen.
+- Currency rates as an optional, isolated module.
+
+## Building
+
+Requires JDK 17 (or 21) for Gradle; not Java 25.
+
+```powershell
+$env:JAVA_HOME = 'C:\Program Files\Microsoft\jdk-17.0.21.103-hotspot'
+.\gradlew.bat assembleDebug testDebugUnitTest
+```
+
+GitHub Actions builds a debug APK on every push to `main`.
