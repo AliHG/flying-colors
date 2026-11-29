@@ -1,0 +1,74 @@
+package com.alihg.flyingcolors.data
+
+import androidx.room.withTransaction
+import java.util.UUID
+
+class LedgerRepository(private val database: LedgerDatabase) {
+    private val dao = database.ledgerDao()
+
+    /** Creates the starter account only when the database really has no accounts. */
+    suspend fun ensureDefaultAccount(nowEpochMs: Long) {
+        database.withTransaction {
+            if (dao.accountCount() == 0) {
+                createAccount("Cash", "USD", nowEpochMs)
+            }
+        }
+    }
+
+    suspend fun createAccount(name: String, currencyCode: String, nowEpochMs: Long) {
+        database.withTransaction {
+            val account = AccountEntity(
+                id = UUID.randomUUID().toString(),
+                name = name.trim(),
+                currencyCode = currencyCode.uppercase(),
+                createdAtEpochMs = nowEpochMs,
+                updatedAtEpochMs = nowEpochMs,
+            )
+            dao.insertAccount(account)
+            dao.insertAuditEvent(
+                AuditEventEntity(
+                    id = UUID.randomUUID().toString(),
+                    aggregateId = account.id,
+                    eventType = "account_created",
+                    payloadVersion = 1,
+                    createdAtEpochMs = nowEpochMs,
+                ),
+            )
+        }
+    }
+
+    /** Ledger entry, balance mutation, and audit event succeed or fail together. */
+    suspend fun recordEntry(
+        accountId: String,
+        amountMinor: Long,
+        currencyCode: String,
+        note: String,
+        nowEpochMs: Long,
+    ) {
+        require(amountMinor != 0L) { "An entry must change the balance." }
+        database.withTransaction {
+            check(dao.applyBalanceDelta(accountId, amountMinor, nowEpochMs) == 1) {
+                "Account does not exist."
+            }
+            val entry = LedgerEntryEntity(
+                id = UUID.randomUUID().toString(),
+                accountId = accountId,
+                amountMinor = amountMinor,
+                currencyCode = currencyCode.uppercase(),
+                note = note.trim(),
+                occurredAtEpochMs = nowEpochMs,
+                createdAtEpochMs = nowEpochMs,
+            )
+            dao.insertEntry(entry)
+            dao.insertAuditEvent(
+                AuditEventEntity(
+                    id = UUID.randomUUID().toString(),
+                    aggregateId = entry.id,
+                    eventType = "ledger_entry_recorded",
+                    payloadVersion = 1,
+                    createdAtEpochMs = nowEpochMs,
+                ),
+            )
+        }
+    }
+}
