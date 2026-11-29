@@ -8,6 +8,8 @@ plugins {
 android {
     namespace = "com.alihg.flyingcolors"
     compileSdk = 35
+    // Use the build tools already installed with Android Studio (avoids a separate 34.x download).
+    buildToolsVersion = "36.0.0"
 
     defaultConfig {
         applicationId = "com.alihg.flyingcolors"
