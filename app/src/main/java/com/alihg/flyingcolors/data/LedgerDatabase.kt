@@ -15,8 +15,8 @@ import androidx.security.crypto.EncryptedSharedPreferences
 import androidx.security.crypto.MasterKey
 
 @Database(
-    entities = [AccountEntity::class, LedgerEntryEntity::class, AuditEventEntity::class],
-    version = 1,
+    entities = [AccountEntity::class, CategoryEntity::class, LedgerEntryEntity::class, AuditEventEntity::class],
+    version = 2,
     exportSchema = true,
 )
 abstract class LedgerDatabase : RoomDatabase() {
@@ -27,8 +27,10 @@ class LedgerDatabaseFactory(private val context: Context) {
     fun create(): LedgerDatabase {
         System.loadLibrary("sqlcipher")
         val passphrase = databasePassphrase()
+        // Explicit migrations only. Never add fallbackToDestructiveMigration(): this is ledger data.
         return Room.databaseBuilder(context, LedgerDatabase::class.java, "flying-colors-ledger.db")
             .openHelperFactory(SupportOpenHelperFactory(passphrase))
+            .addMigrations(*LEDGER_MIGRATIONS)
             .build()
     }
 
@@ -79,13 +81,31 @@ interface LedgerDao {
     /** Newest first; ties broken by insertion time so same-millisecond entries stay in order. */
     @Query(
         """
-        SELECT * FROM ledger_entries
-        WHERE accountId = :accountId
-        ORDER BY occurredAtEpochMs DESC, createdAtEpochMs DESC
+        SELECT ledger_entries.*, categories.name AS categoryName
+        FROM ledger_entries
+        LEFT JOIN categories ON categories.id = ledger_entries.categoryId
+        WHERE ledger_entries.accountId = :accountId
+        ORDER BY ledger_entries.occurredAtEpochMs DESC, ledger_entries.createdAtEpochMs DESC
         LIMIT :limit
         """,
     )
-    fun observeEntries(accountId: String, limit: Int): kotlinx.coroutines.flow.Flow<List<LedgerEntryEntity>>
+    fun observeEntries(accountId: String, limit: Int): kotlinx.coroutines.flow.Flow<List<EntryWithCategory>>
+
+    @Insert(onConflict = OnConflictStrategy.ABORT)
+    suspend fun insertCategory(category: CategoryEntity)
+
+    @Query("SELECT COUNT(*) FROM categories")
+    suspend fun categoryCount(): Int
+
+    @Query("SELECT kind FROM categories WHERE id = :categoryId")
+    suspend fun categoryKind(categoryId: String): EntryKind?
+
+    /** Alphabetical, with the catch-all "Other" last. */
+    @Query(
+        "SELECT * FROM categories WHERE kind = :kind " +
+            "ORDER BY CASE WHEN name = 'Other' THEN 1 ELSE 0 END, name COLLATE NOCASE",
+    )
+    fun observeCategories(kind: EntryKind): kotlinx.coroutines.flow.Flow<List<CategoryEntity>>
 
     /** Totals are always computed from entries, never stored, so they can't drift. */
     @Query(

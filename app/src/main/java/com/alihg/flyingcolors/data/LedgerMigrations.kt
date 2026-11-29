@@ -1,0 +1,54 @@
+package com.alihg.flyingcolors.data
+
+import androidx.room.migration.Migration
+import androidx.sqlite.db.SupportSQLiteDatabase
+
+/**
+ * Every schema change gets an explicit, tested migration (see LedgerMigrationTest).
+ * The SQL must match the exported schema in app/schemas/ exactly, or Room refuses to open the DB.
+ */
+val LEDGER_MIGRATIONS: Array<Migration> = arrayOf(MIGRATION_1_2)
+
+/**
+ * v1 -> v2: adds categories, and gives every entry an explicit kind.
+ * Existing entries keep their amounts, get kind from their sign, and stay uncategorized (NULL).
+ * SQLite can't add a foreign key to an existing table, so ledger_entries is rebuilt and copied.
+ */
+object MIGRATION_1_2 : Migration(1, 2) {
+    override fun migrate(db: SupportSQLiteDatabase) {
+        db.execSQL(
+            "CREATE TABLE IF NOT EXISTS `categories` (`id` TEXT NOT NULL, `name` TEXT NOT NULL, " +
+                "`kind` TEXT NOT NULL, `createdAtEpochMs` INTEGER NOT NULL, PRIMARY KEY(`id`))",
+        )
+        db.execSQL(
+            "CREATE UNIQUE INDEX IF NOT EXISTS `index_categories_kind_name` ON `categories` (`kind`, `name`)",
+        )
+
+        db.execSQL(
+            "CREATE TABLE IF NOT EXISTS `ledger_entries_new` (`id` TEXT NOT NULL, `accountId` TEXT NOT NULL, " +
+                "`kind` TEXT NOT NULL, `amountMinor` INTEGER NOT NULL, `currencyCode` TEXT NOT NULL, " +
+                "`categoryId` TEXT, `note` TEXT NOT NULL, `occurredAtEpochMs` INTEGER NOT NULL, " +
+                "`createdAtEpochMs` INTEGER NOT NULL, PRIMARY KEY(`id`), " +
+                "FOREIGN KEY(`accountId`) REFERENCES `accounts`(`id`) ON UPDATE NO ACTION ON DELETE CASCADE , " +
+                "FOREIGN KEY(`categoryId`) REFERENCES `categories`(`id`) ON UPDATE NO ACTION ON DELETE RESTRICT )",
+        )
+        db.execSQL(
+            "INSERT INTO `ledger_entries_new` (`id`, `accountId`, `kind`, `amountMinor`, `currencyCode`, " +
+                "`categoryId`, `note`, `occurredAtEpochMs`, `createdAtEpochMs`) " +
+                "SELECT `id`, `accountId`, CASE WHEN `amountMinor` > 0 THEN 'INCOME' ELSE 'EXPENSE' END, " +
+                "`amountMinor`, `currencyCode`, NULL, `note`, `occurredAtEpochMs`, `createdAtEpochMs` " +
+                "FROM `ledger_entries`",
+        )
+        db.execSQL("DROP TABLE `ledger_entries`")
+        db.execSQL("ALTER TABLE `ledger_entries_new` RENAME TO `ledger_entries`")
+        db.execSQL(
+            "CREATE INDEX IF NOT EXISTS `index_ledger_entries_accountId` ON `ledger_entries` (`accountId`)",
+        )
+        db.execSQL(
+            "CREATE INDEX IF NOT EXISTS `index_ledger_entries_occurredAtEpochMs` ON `ledger_entries` (`occurredAtEpochMs`)",
+        )
+        db.execSQL(
+            "CREATE INDEX IF NOT EXISTS `index_ledger_entries_categoryId` ON `ledger_entries` (`categoryId`)",
+        )
+    }
+}

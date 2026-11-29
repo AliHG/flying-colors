@@ -11,7 +11,7 @@ class LedgerRepository(private val database: LedgerDatabase) {
 
     fun observeAccount(accountId: String): Flow<AccountEntity?> = dao.observeAccount(accountId)
 
-    fun observeEntries(accountId: String, limit: Int = HISTORY_LIMIT): Flow<List<LedgerEntryEntity>> =
+    fun observeEntries(accountId: String, limit: Int = HISTORY_LIMIT): Flow<List<EntryWithCategory>> =
         dao.observeEntries(accountId, limit)
 
     /** Income/expense totals for the calendar month containing [nowEpochMs], in [zone]. */
@@ -72,29 +72,70 @@ class LedgerRepository(private val database: LedgerDatabase) {
         }
     }
 
-    /** Ledger entry, balance mutation, and audit event succeed or fail together. */
+    fun observeCategories(kind: EntryKind): Flow<List<CategoryEntity>> = dao.observeCategories(kind)
+
+    /** Seeds a starter set of categories only when there are none at all (fresh install or just migrated). */
+    suspend fun ensureDefaultCategories(nowEpochMs: Long) {
+        database.withTransaction {
+            if (dao.categoryCount() == 0) {
+                DEFAULT_CATEGORIES.forEach { (kind, name) -> insertCategory(name, kind, nowEpochMs) }
+            }
+        }
+    }
+
+    suspend fun createCategory(name: String, kind: EntryKind, nowEpochMs: Long): CategoryEntity =
+        database.withTransaction { insertCategory(name, kind, nowEpochMs) }
+
+    private suspend fun insertCategory(name: String, kind: EntryKind, nowEpochMs: Long): CategoryEntity {
+        val cleanName = name.trim()
+        require(cleanName.isNotEmpty()) { "Category name is required." }
+        require(cleanName.length <= MAX_CATEGORY_NAME_LENGTH) { "Category name is too long." }
+        val category = CategoryEntity(UUID.randomUUID().toString(), cleanName, kind, nowEpochMs)
+        dao.insertCategory(category)
+        dao.insertAuditEvent(
+            AuditEventEntity(UUID.randomUUID().toString(), category.id, "category_created", 1, nowEpochMs),
+        )
+        return category
+    }
+
+    /**
+     * Ledger entry, balance mutation, and audit event succeed or fail together.
+     * [amountMinor] is the positive size of the entry; its sign comes from [kind].
+     */
     suspend fun recordEntry(
         accountId: String,
+        kind: EntryKind,
         amountMinor: Long,
         currencyCode: String,
+        categoryId: String?,
         note: String,
         nowEpochMs: Long,
     ) {
-        require(amountMinor != 0L) { "An entry must change the balance." }
+        require(amountMinor > 0L) { "Amount must be above zero." }
         require(note.trim().length <= MAX_NOTE_LENGTH) { "Note is too long." }
+        val signedAmount = when (kind) {
+            EntryKind.INCOME -> amountMinor
+            EntryKind.EXPENSE -> -amountMinor
+        }
         database.withTransaction {
             val accountCurrency = checkNotNull(dao.accountCurrency(accountId)) { "Account does not exist." }
             require(currencyCode.trim().uppercase() == accountCurrency) {
                 "Entry currency $currencyCode doesn't match account currency $accountCurrency."
             }
-            check(dao.applyBalanceDelta(accountId, amountMinor, nowEpochMs) == 1) {
+            if (categoryId != null) {
+                val categoryKind = checkNotNull(dao.categoryKind(categoryId)) { "Category does not exist." }
+                require(categoryKind == kind) { "A ${categoryKind.name.lowercase()} category can't be used for ${kind.name.lowercase()}." }
+            }
+            check(dao.applyBalanceDelta(accountId, signedAmount, nowEpochMs) == 1) {
                 "Account does not exist."
             }
             val entry = LedgerEntryEntity(
                 id = UUID.randomUUID().toString(),
                 accountId = accountId,
-                amountMinor = amountMinor,
+                kind = kind,
+                amountMinor = signedAmount,
                 currencyCode = currencyCode.uppercase(),
+                categoryId = categoryId,
                 note = note.trim(),
                 occurredAtEpochMs = nowEpochMs,
                 createdAtEpochMs = nowEpochMs,
@@ -115,6 +156,23 @@ class LedgerRepository(private val database: LedgerDatabase) {
 
 const val MAX_ACCOUNT_NAME_LENGTH = 40
 const val MAX_NOTE_LENGTH = 250
+const val MAX_CATEGORY_NAME_LENGTH = 30
+
+/** Starter categories; users can add their own. Names are plain and generic on purpose. */
+val DEFAULT_CATEGORIES: List<Pair<EntryKind, String>> = listOf(
+    EntryKind.EXPENSE to "Food & groceries",
+    EntryKind.EXPENSE to "Transport",
+    EntryKind.EXPENSE to "Housing",
+    EntryKind.EXPENSE to "Bills & utilities",
+    EntryKind.EXPENSE to "Shopping",
+    EntryKind.EXPENSE to "Health",
+    EntryKind.EXPENSE to "Entertainment",
+    EntryKind.EXPENSE to "Other",
+    EntryKind.INCOME to "Salary",
+    EntryKind.INCOME to "Gifts",
+    EntryKind.INCOME to "Refunds",
+    EntryKind.INCOME to "Other",
+)
 
 /**
  * Real ISO 4217 codes known to the platform, minus the testing/"no currency" codes.

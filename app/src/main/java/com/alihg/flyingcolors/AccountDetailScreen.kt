@@ -43,7 +43,8 @@ import androidx.compose.ui.unit.dp
 import com.alihg.flyingcolors.data.AccountEntity
 import com.alihg.flyingcolors.data.BalanceCheck
 import com.alihg.flyingcolors.data.HISTORY_LIMIT
-import com.alihg.flyingcolors.data.LedgerEntryEntity
+import com.alihg.flyingcolors.data.EntryKind
+import com.alihg.flyingcolors.data.EntryWithCategory
 import com.alihg.flyingcolors.data.LedgerRepository
 import com.alihg.flyingcolors.data.PeriodTotals
 import kotlinx.coroutines.Dispatchers
@@ -199,20 +200,24 @@ private fun BalanceMismatchCard(check: BalanceCheck, currencyCode: String) {
 }
 
 @Composable
-private fun EntryRow(entry: LedgerEntryEntity) {
-    val isIncome = entry.amountMinor > 0
+private fun EntryRow(row: EntryWithCategory) {
+    val entry = row.entry
+    val isIncome = entry.kind == EntryKind.INCOME
+    // Title: the note if there is one, else the category, else the kind.
+    // Subtitle: category (when the title is the note), then date.
+    val title = entry.note.ifBlank { row.categoryName ?: entry.kind.label() }
+    val subtitle = listOfNotNull(
+        row.categoryName?.takeIf { entry.note.isNotBlank() },
+        formatEntryDate(entry.occurredAtEpochMs),
+    ).joinToString(" · ")
     Row(
         modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 12.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Column(modifier = Modifier.weight(1f)) {
+            Text(title, maxLines = 1, overflow = TextOverflow.Ellipsis)
             Text(
-                entry.note.ifBlank { if (isIncome) "Income" else "Expense" },
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-            )
-            Text(
-                formatEntryDate(entry.occurredAtEpochMs),
+                subtitle,
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )

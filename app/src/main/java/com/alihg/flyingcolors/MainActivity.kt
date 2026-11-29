@@ -11,6 +11,19 @@ import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.SegmentedButton
+import androidx.compose.material3.SegmentedButtonDefaults
+import androidx.compose.material3.SingleChoiceSegmentedButtonRow
+import androidx.compose.ui.Alignment
+import com.alihg.flyingcolors.data.CategoryEntity
+import com.alihg.flyingcolors.data.EntryKind
+import com.alihg.flyingcolors.data.MAX_CATEGORY_NAME_LENGTH
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.text.KeyboardOptions
@@ -77,7 +90,9 @@ private fun FlyingColorsApp(
     // Check the database itself, not the Flow's initial empty list, so restarts don't add duplicates.
     LaunchedEffect(Unit) {
         withContext(Dispatchers.IO) {
-            repository.ensureDefaultAccount(System.currentTimeMillis())
+            val now = System.currentTimeMillis()
+            repository.ensureDefaultAccount(now)
+            repository.ensureDefaultCategories(now)
         }
     }
 
@@ -135,13 +150,19 @@ private fun FlyingColorsApp(
         transactionAccount?.let { account ->
             RecordTransactionDialog(
                 account = account,
+                categoriesFor = { kind -> repository.observeCategories(kind) },
+                onCreateCategory = { name, kind ->
+                    withContext(Dispatchers.IO) { repository.createCategory(name, kind, System.currentTimeMillis()) }
+                },
                 onDismiss = { transactionAccount = null },
-                onSave = { amountMinor, note ->
+                onSave = { kind, amountMinor, categoryId, note ->
                     withContext(Dispatchers.IO) {
                         repository.recordEntry(
                             accountId = account.id,
+                            kind = kind,
                             amountMinor = amountMinor,
                             currencyCode = account.currencyCode,
+                            categoryId = categoryId,
                             note = note,
                             nowEpochMs = System.currentTimeMillis(),
                         )
@@ -252,28 +273,61 @@ private fun AccountCard(account: AccountEntity, onOpen: () -> Unit, onRecordTran
     }
 }
 
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
 private fun RecordTransactionDialog(
     account: AccountEntity,
+    categoriesFor: (EntryKind) -> Flow<List<CategoryEntity>>,
+    onCreateCategory: suspend (name: String, kind: EntryKind) -> CategoryEntity,
     onDismiss: () -> Unit,
-    onSave: suspend (amountMinor: Long, note: String) -> Unit,
+    onSave: suspend (kind: EntryKind, amountMinor: Long, categoryId: String?, note: String) -> Unit,
 ) {
     var amount by remember { mutableStateOf("") }
     var note by remember { mutableStateOf("") }
-    var isIncome by remember { mutableStateOf(false) }
+    var kind by remember { mutableStateOf(EntryKind.EXPENSE) }
+    var categoryId by remember { mutableStateOf<String?>(null) }
+    var addingCategory by remember { mutableStateOf(false) }
+    var newCategoryName by remember { mutableStateOf("") }
     var saving by remember { mutableStateOf(false) }
     var saveError by remember { mutableStateOf<String?>(null) }
     val scope = rememberCoroutineScope()
+
+    val categories by remember(kind) { categoriesFor(kind) }.collectAsState(initial = emptyList())
     val parsed = parseAmount(amount, account.currencyCode)
     val parsedMinor = parsed.minor
     val canSave = !saving && parsedMinor != null
+
+    val trimmedNewName = newCategoryName.trim()
+    val newNameError = when {
+        trimmedNewName.isNotEmpty() && categories.any { it.name.equals(trimmedNewName, ignoreCase = true) } ->
+            "That category already exists."
+        else -> null
+    }
 
     AlertDialog(
         onDismissRequest = { if (!saving) onDismiss() },
         title = { Text("Record transaction") },
         text = {
-            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+            Column(
+                modifier = Modifier.verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
                 Text(account.name + " · " + account.currencyCode)
+                SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth().testTag("transaction_kind")) {
+                    EntryKind.entries.forEachIndexed { index, option ->
+                        SegmentedButton(
+                            selected = kind == option,
+                            onClick = {
+                                if (kind != option) {
+                                    kind = option
+                                    categoryId = null // categories belong to one kind
+                                    addingCategory = false
+                                }
+                            },
+                            shape = SegmentedButtonDefaults.itemShape(index, EntryKind.entries.size),
+                        ) { Text(option.label()) }
+                    }
+                }
                 OutlinedTextField(
                     value = amount,
                     onValueChange = { amount = it; saveError = null },
@@ -285,6 +339,51 @@ private fun RecordTransactionDialog(
                     supportingText = { parsed.error?.let { Text(it) } },
                     modifier = Modifier.fillMaxWidth().testTag("transaction_amount"),
                 )
+                Text("Category (optional)", style = MaterialTheme.typography.labelLarge)
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    categories.forEach { category ->
+                        FilterChip(
+                            selected = categoryId == category.id,
+                            onClick = { categoryId = if (categoryId == category.id) null else category.id },
+                            label = { Text(category.name) },
+                        )
+                    }
+                    FilterChip(
+                        selected = addingCategory,
+                        onClick = { addingCategory = !addingCategory; newCategoryName = "" },
+                        label = { Text("+ New") },
+                        modifier = Modifier.testTag("new_category"),
+                    )
+                }
+                if (addingCategory) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        OutlinedTextField(
+                            value = newCategoryName,
+                            onValueChange = { newCategoryName = it.take(MAX_CATEGORY_NAME_LENGTH) },
+                            label = { Text("New ${kind.label().lowercase()} category") },
+                            singleLine = true,
+                            isError = newNameError != null,
+                            supportingText = newNameError?.let { { Text(it) } },
+                            keyboardOptions = KeyboardOptions(capitalization = KeyboardCapitalization.Sentences),
+                            modifier = Modifier.weight(1f).testTag("new_category_name"),
+                        )
+                        TextButton(
+                            enabled = trimmedNewName.isNotEmpty() && newNameError == null && !saving,
+                            onClick = {
+                                scope.launch {
+                                    try {
+                                        val created = onCreateCategory(trimmedNewName, kind)
+                                        categoryId = created.id
+                                        addingCategory = false
+                                        newCategoryName = ""
+                                    } catch (e: Exception) {
+                                        saveError = "Couldn't add the category."
+                                    }
+                                }
+                            },
+                        ) { Text("Add") }
+                    }
+                }
                 OutlinedTextField(
                     value = note,
                     onValueChange = { note = it.take(MAX_NOTE_LENGTH); saveError = null },
@@ -292,10 +391,6 @@ private fun RecordTransactionDialog(
                     placeholder = { Text("Optional") },
                     modifier = Modifier.fillMaxWidth().testTag("transaction_note"),
                 )
-                Button(
-                    onClick = { isIncome = !isIncome },
-                    modifier = Modifier.testTag("transaction_type"),
-                ) { Text(if (isIncome) "Income" else "Expense") }
                 saveError?.let { Text(it, color = MaterialTheme.colorScheme.error) }
             }
         },
@@ -306,8 +401,7 @@ private fun RecordTransactionDialog(
                     saving = true
                     scope.launch {
                         try {
-                            val signedAmount = checkNotNull(parsedMinor).let { if (isIncome) it else -it }
-                            onSave(signedAmount, note)
+                            onSave(kind, checkNotNull(parsedMinor), categoryId, note)
                         } catch (e: Exception) {
                             saveError = e.message ?: "Couldn't save the transaction."
                             saving = false
@@ -321,4 +415,9 @@ private fun RecordTransactionDialog(
             TextButton(enabled = !saving, onClick = onDismiss) { Text("Cancel") }
         },
     )
+}
+
+fun EntryKind.label(): String = when (this) {
+    EntryKind.INCOME -> "Income"
+    EntryKind.EXPENSE -> "Expense"
 }
