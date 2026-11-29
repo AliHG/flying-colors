@@ -16,11 +16,16 @@ class LedgerRepository(private val database: LedgerDatabase) {
     }
 
     suspend fun createAccount(name: String, currencyCode: String, nowEpochMs: Long) {
+        val cleanName = name.trim()
+        val cleanCurrency = currencyCode.trim().uppercase()
+        require(cleanName.isNotEmpty()) { "Account name is required." }
+        require(cleanName.length <= MAX_ACCOUNT_NAME_LENGTH) { "Account name is too long." }
+        require(isValidCurrencyCode(cleanCurrency)) { "Unknown currency code: $cleanCurrency" }
         database.withTransaction {
             val account = AccountEntity(
                 id = UUID.randomUUID().toString(),
-                name = name.trim(),
-                currencyCode = currencyCode.uppercase(),
+                name = cleanName,
+                currencyCode = cleanCurrency,
                 createdAtEpochMs = nowEpochMs,
                 updatedAtEpochMs = nowEpochMs,
             )
@@ -72,3 +77,9 @@ class LedgerRepository(private val database: LedgerDatabase) {
         }
     }
 }
+
+const val MAX_ACCOUNT_NAME_LENGTH = 40
+
+/** True when [code] is an ISO 4217 code the platform knows, e.g. USD, EUR, EGP. */
+fun isValidCurrencyCode(code: String): Boolean =
+    code.length == 3 && runCatching { java.util.Currency.getInstance(code) }.isSuccess
