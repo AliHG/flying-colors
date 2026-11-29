@@ -1,7 +1,13 @@
 package com.alihg.flyingcolors
 
 import android.os.Bundle
-import androidx.activity.ComponentActivity
+import android.os.SystemClock
+import android.view.WindowManager
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Settings
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.fragment.app.FragmentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.compose.foundation.isSystemInDarkTheme
@@ -54,7 +60,6 @@ import androidx.compose.ui.text.input.KeyboardCapitalization
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import com.alihg.flyingcolors.data.AccountEntity
-import com.alihg.flyingcolors.data.LedgerDatabaseFactory
 import com.alihg.flyingcolors.data.LedgerRepository
 import com.alihg.flyingcolors.data.MAX_ACCOUNT_NAME_LENGTH
 import com.alihg.flyingcolors.data.MAX_NOTE_LENGTH
@@ -64,14 +69,117 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
-class MainActivity : ComponentActivity() {
+class MainActivity : FragmentActivity() {
+    private lateinit var lockSettings: AppLockSettings
+    private var lockEnabled by mutableStateOf(false)
+    private var locked by mutableStateOf(false)
+    private var lockMessage by mutableStateOf<String?>(null)
+    private var settingsMessage by mutableStateOf<String?>(null)
+
+    /** True while the system unlock prompt is up; its PIN screen stops this activity, which isn't "leaving". */
+    private var prompting = false
+
     override fun onCreate(savedInstanceState: Bundle?) {
         // Draws behind the system bars and picks status-bar icon colors that match the theme.
         enableEdgeToEdge()
         super.onCreate(savedInstanceState)
-        val database = LedgerDatabaseFactory(applicationContext).create()
-        val repository = LedgerRepository(database)
-        setContent { FlyingColorsApp(repository, database.ledgerDao().observeAccounts()) }
+        lockSettings = AppLockSettings(this)
+        lockEnabled = lockSettings.enabled
+        if (!lockEnabled) AppLockSession.unlocked = true
+        locked = !AppLockSession.unlocked
+        applySecureFlag()
+        LedgerSession.start(this)
+        setContent { Root() }
+    }
+
+    override fun onStart() {
+        super.onStart()
+        val now = SystemClock.elapsedRealtime()
+        if (AppLockPolicy.shouldLockOnReturn(lockEnabled, AppLockSession.backgroundedAtMs, now)) {
+            AppLockSession.unlocked = false
+            locked = true
+        }
+        AppLockSession.backgroundedAtMs = null
+    }
+
+    override fun onStop() {
+        super.onStop()
+        if (!isChangingConfigurations && !prompting) {
+            AppLockSession.backgroundedAtMs = SystemClock.elapsedRealtime()
+        }
+    }
+
+    private fun unlock() {
+        if (prompting) return
+        prompting = true
+        promptForUnlock("Unlock Flying Colors") { error ->
+            prompting = false
+            if (error == null) {
+                AppLockSession.unlocked = true
+                locked = false
+                lockMessage = null
+            } else {
+                lockMessage = error
+            }
+        }
+    }
+
+    /** Turning the lock on or off both require unlocking, so nobody else can switch it off. */
+    private fun changeAppLock(enable: Boolean) {
+        if (prompting) return
+        if (enable && !canUseAppLock(this)) {
+            settingsMessage = "Set up a screen lock on your phone first."
+            return
+        }
+        prompting = true
+        promptForUnlock(if (enable) "Turn on app lock" else "Turn off app lock") { error ->
+            prompting = false
+            if (error == null) {
+                lockSettings.enabled = enable
+                lockEnabled = enable
+                AppLockSession.unlocked = true
+                settingsMessage = null
+                applySecureFlag()
+            } else {
+                settingsMessage = error.ifBlank { null }
+            }
+        }
+    }
+
+    /** With the lock on, hide content from Recent apps and block screenshots. */
+    private fun applySecureFlag() {
+        if (lockEnabled) {
+            window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+        } else {
+            window.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
+        }
+    }
+
+    @Composable
+    private fun Root() {
+        val colors = if (isSystemInDarkTheme()) darkColorScheme() else lightColorScheme()
+        MaterialTheme(colorScheme = colors) {
+            if (locked) {
+                LockedScreen(lockMessage, onUnlock = ::unlock)
+            } else {
+                val state by LedgerSession.state.collectAsState()
+                when (val current = state) {
+                    StartupState.Opening -> OpeningScreen()
+                    is StartupState.Problem -> UnlockProblemScreen(
+                        problem = current.result,
+                        onRetry = { LedgerSession.retry(this) },
+                        onStartOver = { LedgerSession.startOver(this) },
+                    )
+                    is StartupState.Ready -> FlyingColorsApp(
+                        repository = current.repository,
+                        lockEnabled = lockEnabled,
+                        lockAvailable = canUseAppLock(this),
+                        lockMessage = settingsMessage,
+                        onToggleLock = ::changeAppLock,
+                    )
+                }
+            }
+        }
     }
 }
 
@@ -79,34 +187,47 @@ class MainActivity : ComponentActivity() {
 @Composable
 private fun FlyingColorsApp(
     repository: LedgerRepository,
-    accounts: Flow<List<AccountEntity>>,
+    lockEnabled: Boolean,
+    lockAvailable: Boolean,
+    lockMessage: String?,
+    onToggleLock: (Boolean) -> Unit,
 ) {
-    val accountList by accounts.collectAsState(initial = emptyList())
+    val accountList by remember { repository.observeAccounts() }.collectAsState(initial = emptyList())
     var showAddAccount by remember { mutableStateOf(false) }
     var transactionAccount by remember { mutableStateOf<AccountEntity?>(null) }
-    // Survives rotation/process recreation so the user stays on the account they opened.
+    // Survive rotation/process recreation so the user stays where they were.
     var openAccountId by rememberSaveable { mutableStateOf<String?>(null) }
+    var showSettings by rememberSaveable { mutableStateOf(false) }
 
-    // Check the database itself, not the Flow's initial empty list, so restarts don't add duplicates.
-    LaunchedEffect(Unit) {
-        withContext(Dispatchers.IO) {
-            val now = System.currentTimeMillis()
-            repository.ensureDefaultAccount(now)
-            repository.ensureDefaultCategories(now)
-        }
-    }
-
-    val colors = if (isSystemInDarkTheme()) darkColorScheme() else lightColorScheme()
-    MaterialTheme(colorScheme = colors) {
+    run {
         val detailId = openAccountId
-        if (detailId != null) {
+        if (showSettings) {
+            SettingsScreen(
+                lockEnabled = lockEnabled,
+                lockAvailable = lockAvailable,
+                lockMessage = lockMessage,
+                onToggleLock = onToggleLock,
+                onBack = { showSettings = false },
+            )
+        } else if (detailId != null) {
             AccountDetailScreen(
                 accountId = detailId,
                 repository = repository,
                 onBack = { openAccountId = null },
                 onRecordTransaction = { transactionAccount = it },
             )
-        } else Scaffold(topBar = { TopAppBar(title = { Text("Flying Colors") }) }) { padding ->
+        } else Scaffold(
+            topBar = {
+                TopAppBar(
+                    title = { Text("Flying Colors") },
+                    actions = {
+                        IconButton(onClick = { showSettings = true }, modifier = Modifier.testTag("open_settings")) {
+                            Icon(Icons.Filled.Settings, contentDescription = "Settings")
+                        }
+                    },
+                )
+            },
+        ) { padding ->
             LazyColumn(
                 modifier = Modifier.fillMaxSize().padding(padding),
                 contentPadding = PaddingValues(16.dp),

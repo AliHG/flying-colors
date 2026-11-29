@@ -9,6 +9,8 @@ import java.util.UUID
 class LedgerRepository(private val database: LedgerDatabase) {
     private val dao = database.ledgerDao()
 
+    fun observeAccounts(): Flow<List<AccountEntity>> = dao.observeAccounts()
+
     fun observeAccount(accountId: String): Flow<AccountEntity?> = dao.observeAccount(accountId)
 
     fun observeEntries(accountId: String, limit: Int = HISTORY_LIMIT): Flow<List<EntryWithCategory>> =
