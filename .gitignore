@@ -17,3 +17,6 @@ captures/
 # Signing keys
 *.jks
 *.keystore
+
+# Shared debug key is intentionally committed (debug builds only)
+!app/debug.keystore

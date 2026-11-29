@@ -80,6 +80,15 @@ class LedgerRepository(private val database: LedgerDatabase) {
 
 const val MAX_ACCOUNT_NAME_LENGTH = 40
 
-/** True when [code] is an ISO 4217 code the platform knows, e.g. USD, EUR, EGP. */
-fun isValidCurrencyCode(code: String): Boolean =
-    code.length == 3 && runCatching { java.util.Currency.getInstance(code) }.isSuccess
+/**
+ * Real ISO 4217 codes known to the platform, minus the testing/"no currency" codes.
+ * Android's Currency.getInstance() accepts ANY 3-letter string, so we check this list instead.
+ */
+private val knownCurrencyCodes: Set<String> by lazy {
+    java.util.Currency.getAvailableCurrencies()
+        .map { it.currencyCode }
+        .toSet() - setOf("XXX", "XTS", "XYZ")
+}
+
+/** True when [code] is a real ISO 4217 currency code, e.g. USD, EUR, EGP. */
+fun isValidCurrencyCode(code: String): Boolean = code in knownCurrencyCodes

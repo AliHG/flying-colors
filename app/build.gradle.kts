@@ -17,7 +17,21 @@ android {
         versionName = "0.1.0"
     }
 
+    // Shared debug key (standard public debug passwords) so every CI build can install
+    // over the previous one. Not for release builds.
+    signingConfigs {
+        getByName("debug") {
+            storeFile = file("debug.keystore")
+            storePassword = "android"
+            keyAlias = "androiddebugkey"
+            keyPassword = "android"
+        }
+    }
+
     buildTypes {
+        debug {
+            signingConfig = signingConfigs.getByName("debug")
+        }
         release {
             isMinifyEnabled = false
         }
