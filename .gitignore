@@ -23,3 +23,4 @@ captures/
 
 # Private working notes (reference legacy-app investigation; keep out of the public repo)
 CLAUDE_HANDOVER.md
+handover/
