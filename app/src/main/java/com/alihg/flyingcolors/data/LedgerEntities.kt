@@ -133,3 +133,22 @@ data class ManualRateEntity(
     val rate: String,
     val updatedAtEpochMs: Long,
 )
+
+/** One row of the all-transactions list: an entry plus the names the list shows and searches. */
+data class TransactionRow(
+    @androidx.room.Embedded val entry: LedgerEntryEntity,
+    val accountName: String,
+    val categoryName: String?,
+    val reversedByEntryId: String?,
+    val originalNote: String?,
+) {
+    fun asEntryWithCategory() = EntryWithCategory(entry, categoryName, reversedByEntryId, originalNote)
+}
+
+/** Income/expense totals for one currency within a filtered set of entries (reversals net out by kind). */
+data class CurrencyTotals(
+    val currencyCode: String,
+    val incomeMinor: Long,
+    val expenseMinor: Long,
+    val entryCount: Int,
+)

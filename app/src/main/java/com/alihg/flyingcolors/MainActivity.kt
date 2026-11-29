@@ -4,6 +4,7 @@ import android.os.Bundle
 import android.os.SystemClock
 import android.view.WindowManager
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.List
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -203,6 +204,7 @@ private fun FlyingColorsApp(
     // Survive rotation/process recreation so the user stays where they were.
     var openAccountId by rememberSaveable { mutableStateOf<String?>(null) }
     var showSettings by rememberSaveable { mutableStateOf(false) }
+    var showTransactions by rememberSaveable { mutableStateOf(false) }
 
     // Manual rates (user data, in the ledger DB) + downloaded rates (public cache) for every converted amount.
     val manualRates by remember { repository.observeManualRates() }.collectAsState(initial = emptyList())
@@ -218,7 +220,9 @@ private fun FlyingColorsApp(
 
     CompositionLocalProvider(LocalRateSources provides rateSources) {
         val detailId = openAccountId
-        if (showSettings) {
+        if (showTransactions) {
+            TransactionsScreen(repository = repository, onBack = { showTransactions = false })
+        } else if (showSettings) {
             SettingsScreen(
                 repository = repository,
                 lockEnabled = lockEnabled,
@@ -239,6 +243,9 @@ private fun FlyingColorsApp(
                 TopAppBar(
                     title = { Text("Flying Colors") },
                     actions = {
+                        IconButton(onClick = { showTransactions = true }, modifier = Modifier.testTag("open_transactions")) {
+                            Icon(Icons.AutoMirrored.Filled.List, contentDescription = "All transactions")
+                        }
                         IconButton(onClick = { showSettings = true }, modifier = Modifier.testTag("open_settings")) {
                             Icon(Icons.Filled.Settings, contentDescription = "Settings")
                         }

@@ -21,6 +21,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
@@ -80,6 +81,7 @@ fun AccountDetailScreen(
     var balanceCheck by remember(accountId) { mutableStateOf<BalanceCheck?>(null) }
     var selectedEntryId by remember(accountId) { mutableStateOf<String?>(null) }
     val detailScope = rememberCoroutineScope()
+    var editing by remember(accountId) { mutableStateOf(false) }
     LaunchedEffect(accountId, account?.balanceMinor) {
         if (account != null) {
             balanceCheck = withContext(Dispatchers.IO) { repository.checkBalance(accountId) }
@@ -93,6 +95,13 @@ fun AccountDetailScreen(
                 navigationIcon = {
                     IconButton(onClick = onBack, modifier = Modifier.testTag("detail_back")) {
                         Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back")
+                    }
+                },
+                actions = {
+                    if (account != null) {
+                        IconButton(onClick = { editing = true }, modifier = Modifier.testTag("edit_account")) {
+                            Icon(Icons.Filled.Edit, contentDescription = "Edit account")
+                        }
                     }
                 },
             )
@@ -161,6 +170,17 @@ fun AccountDetailScreen(
                 }
             }
         }
+    }
+
+    val currentAccount = account
+    if (editing && currentAccount != null) {
+        EditAccountDialog(
+            account = currentAccount,
+            hasEntries = !entries.isNullOrEmpty(),
+            repository = repository,
+            onDismiss = { editing = false },
+            onDeleted = { editing = false; onBack() },
+        )
     }
 
     // Looked up from the live list so the dialog reflects a reversal as soon as it's saved.
@@ -248,11 +268,12 @@ private fun entryTitle(row: EntryWithCategory): String {
 }
 
 @Composable
-private fun EntryRow(row: EntryWithCategory, onClick: () -> Unit) {
+internal fun EntryRow(row: EntryWithCategory, onClick: () -> Unit, extraSubtitle: String? = null) {
     val entry = row.entry
     // Title: the note if there is one, else the category, else the kind.
     // Subtitle: category (when the title is the note), "Reversed" if cancelled, then date.
     val subtitle = listOfNotNull(
+        extraSubtitle,
         row.categoryName?.takeIf { entry.note.isNotBlank() && !row.isReversal },
         "Reversed".takeIf { row.isReversed },
         formatEntryDate(entry.occurredAtEpochMs),
@@ -291,10 +312,11 @@ private fun EntryRow(row: EntryWithCategory, onClick: () -> Unit) {
 }
 
 @Composable
-private fun EntryDetailsDialog(
+internal fun EntryDetailsDialog(
     row: EntryWithCategory,
     onDismiss: () -> Unit,
     onReverse: suspend () -> Unit,
+    accountName: String? = null,
 ) {
     val entry = row.entry
     var confirming by remember(entry.id) { mutableStateOf(false) }
@@ -320,6 +342,7 @@ private fun EntryDetailsDialog(
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                 } else {
+                    accountName?.let { DetailLine("Account", it) }
                     DetailLine("Amount", formatSignedMoney(entry.amountMinor, entry.currencyCode))
                     DetailLine("Type", entry.kind.label())
                     DetailLine("Category", row.categoryName ?: "Uncategorized")
@@ -400,3 +423,113 @@ private val entryDateFormat: DateTimeFormatter =
 
 private fun formatEntryDate(epochMs: Long): String =
     entryDateFormat.format(Instant.ofEpochMilli(epochMs).atZone(ZoneId.systemDefault()))
+
+/**
+ * Rename an account; change its currency only while it has no entries; delete it only if it has never
+ * had an entry and isn't the last account. The repository enforces the same rules.
+ */
+@Composable
+private fun EditAccountDialog(
+    account: AccountEntity,
+    hasEntries: Boolean,
+    repository: LedgerRepository,
+    onDismiss: () -> Unit,
+    onDeleted: () -> Unit,
+) {
+    val scope = rememberCoroutineScope()
+    var name by remember { mutableStateOf(account.name) }
+    var currency by remember { mutableStateOf(account.currencyCode) }
+    var error by remember { mutableStateOf<String?>(null) }
+    var working by remember { mutableStateOf(false) }
+    var deleteBlocker by remember { mutableStateOf<String?>("…") }
+    var confirmDelete by remember { mutableStateOf(false) }
+    LaunchedEffect(account.id) {
+        deleteBlocker = withContext(Dispatchers.IO) { repository.deleteBlocker(account.id) }
+    }
+    val changed = name.trim() != account.name || currency != account.currencyCode
+    val canSave = !working && name.isNotBlank() && changed
+
+    AlertDialog(
+        onDismissRequest = { if (!working) onDismiss() },
+        title = { Text(if (confirmDelete) "Delete \"${account.name}\"?" else "Edit account") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                if (confirmDelete) {
+                    Text("This account has no entries. Deleting it can't be undone, but you can add it again any time.")
+                } else {
+                    androidx.compose.material3.OutlinedTextField(
+                        value = name,
+                        onValueChange = { name = it.take(com.alihg.flyingcolors.data.MAX_ACCOUNT_NAME_LENGTH); error = null },
+                        label = { Text("Name") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth().testTag("edit_account_name"),
+                    )
+                    if (hasEntries) {
+                        DetailLine("Currency", "${account.currencyCode} · ${currencyName(account.currencyCode)}")
+                        Text(
+                            "The currency can't change once an account has entries. To use another currency, add a new account.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    } else {
+                        CurrencyPicker(selected = currency, onSelected = { currency = it; error = null }, label = "Currency", tag = "edit_account_currency")
+                    }
+                    val blocker = deleteBlocker
+                    if (blocker == null) {
+                        TextButton(onClick = { confirmDelete = true }, modifier = Modifier.testTag("delete_account")) {
+                            Text("Delete account", color = MaterialTheme.colorScheme.error)
+                        }
+                    } else if (blocker != "…") {
+                        Text(blocker, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
+                }
+                error?.let { Text(it, color = MaterialTheme.colorScheme.error) }
+            }
+        },
+        confirmButton = {
+            if (confirmDelete) {
+                TextButton(
+                    enabled = !working,
+                    onClick = {
+                        working = true
+                        scope.launch {
+                            try {
+                                withContext(Dispatchers.IO) { repository.deleteAccount(account.id, System.currentTimeMillis()) }
+                                onDeleted()
+                            } catch (e: Exception) {
+                                error = e.message ?: "Couldn't delete the account."
+                                working = false
+                                confirmDelete = false
+                            }
+                        }
+                    },
+                    modifier = Modifier.testTag("confirm_delete_account"),
+                ) { Text("Delete", color = MaterialTheme.colorScheme.error) }
+            } else {
+                TextButton(
+                    enabled = canSave,
+                    onClick = {
+                        working = true
+                        scope.launch {
+                            try {
+                                withContext(Dispatchers.IO) {
+                                    repository.updateAccount(account.id, name, currency, System.currentTimeMillis())
+                                }
+                                onDismiss()
+                            } catch (e: Exception) {
+                                error = e.message ?: "Couldn't save the account."
+                                working = false
+                            }
+                        }
+                    },
+                    modifier = Modifier.testTag("save_account"),
+                ) { Text("Save") }
+            }
+        },
+        dismissButton = {
+            TextButton(enabled = !working, onClick = { if (confirmDelete) confirmDelete = false else onDismiss() }) {
+                Text(if (confirmDelete) "Back" else "Cancel")
+            }
+        },
+    )
+}

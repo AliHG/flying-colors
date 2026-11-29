@@ -49,6 +49,20 @@ class LedgerRepository(private val database: LedgerDatabase) {
 
     fun observeManualRates(): Flow<List<ManualRateEntity>> = dao.observeManualRates()
 
+    /** Entries across all accounts matching [filter], newest first (capped at [limit]). */
+    fun observeTransactions(filter: TransactionFilter, limit: Int = TRANSACTIONS_LIMIT): Flow<List<TransactionRow>> =
+        dao.observeTransactions(
+            filter.fromEpochMs, filter.toEpochMs, filter.accountId, filter.category.mode, filter.category.id,
+            filter.kind, searchPattern(filter.search), limit,
+        )
+
+    /** Totals per currency for everything matching [filter] (not limited to the rows shown). */
+    fun observeTransactionTotals(filter: TransactionFilter): Flow<List<CurrencyTotals>> =
+        dao.observeTransactionTotals(
+            filter.fromEpochMs, filter.toEpochMs, filter.accountId, filter.category.mode, filter.category.id,
+            filter.kind, searchPattern(filter.search),
+        )
+
     /**
      * Saves "1 [base] = [rate] [quote]", replacing any earlier rate for this pair in either direction.
      * Display-only: used instead of downloaded rates, never to change ledger amounts.
@@ -76,6 +90,48 @@ class LedgerRepository(private val database: LedgerDatabase) {
         }
     }
 
+    /**
+     * Renames an account and/or changes its currency. The currency can only change while the account
+     * has no entries, so existing history is never reinterpreted in another currency.
+     */
+    suspend fun updateAccount(accountId: String, name: String, currencyCode: String, nowEpochMs: Long) {
+        val cleanName = name.trim()
+        val cleanCurrency = currencyCode.trim().uppercase()
+        require(cleanName.isNotEmpty()) { "Account name is required." }
+        require(cleanName.length <= MAX_ACCOUNT_NAME_LENGTH) { "Account name is too long." }
+        require(isValidCurrencyCode(cleanCurrency)) { "Unknown currency code: $cleanCurrency" }
+        database.withTransaction {
+            val current = checkNotNull(dao.accounts().firstOrNull { it.id == accountId }) { "Account does not exist." }
+            require(dao.countAccountsNamed(cleanName, excludeId = accountId) == 0) { "You already have an account with this name." }
+            if (cleanCurrency != current.currencyCode) {
+                require(dao.entryCount(accountId) == 0) {
+                    "This account already has entries, so its currency can't change. Create a new account instead."
+                }
+            }
+            if (cleanName == current.name && cleanCurrency == current.currencyCode) return@withTransaction
+            dao.updateAccountDetails(accountId, cleanName, cleanCurrency, nowEpochMs)
+            dao.insertAuditEvent(AuditEventEntity(UUID.randomUUID().toString(), accountId, "account_updated", 1, nowEpochMs))
+        }
+    }
+
+    /** Why an account can't be deleted right now, or null if it can. */
+    suspend fun deleteBlocker(accountId: String): String? = database.withTransaction {
+        when {
+            dao.entryCount(accountId) > 0 -> "Accounts with entries can't be deleted, so their history is kept."
+            dao.accountCount() <= 1 -> "You need at least one account."
+            else -> null
+        }
+    }
+
+    /** Deletes an account that has never had an entry (and isn't the last one). */
+    suspend fun deleteAccount(accountId: String, nowEpochMs: Long) {
+        database.withTransaction {
+            deleteBlocker(accountId)?.let { throw IllegalArgumentException(it) }
+            check(dao.deleteAccount(accountId) == 1) { "Account does not exist." }
+            dao.insertAuditEvent(AuditEventEntity(UUID.randomUUID().toString(), accountId, "account_deleted", 1, nowEpochMs))
+        }
+    }
+
     /** Turns "also show this account in the default currency" on or off. Display-only. */
     suspend fun setShowInDefaultCurrency(accountId: String, show: Boolean, nowEpochMs: Long) {
         database.withTransaction {
@@ -98,6 +154,7 @@ class LedgerRepository(private val database: LedgerDatabase) {
         require(cleanName.length <= MAX_ACCOUNT_NAME_LENGTH) { "Account name is too long." }
         require(isValidCurrencyCode(cleanCurrency)) { "Unknown currency code: $cleanCurrency" }
         database.withTransaction {
+            require(dao.countAccountsNamed(cleanName, excludeId = "") == 0) { "You already have an account with this name." }
             val account = AccountEntity(
                 id = UUID.randomUUID().toString(),
                 name = cleanName,
@@ -324,4 +381,39 @@ const val HISTORY_LIMIT = 200
 
 data class BalanceCheck(val storedMinor: Long, val entriesMinor: Long) {
     val isConsistent: Boolean get() = storedMinor == entriesMinor
+}
+
+const val TRANSACTIONS_LIMIT = 500
+
+/** Which category entries must have: any, none, or one specific category. */
+sealed class CategoryFilter(val mode: Int, val id: String) {
+    data object Any : CategoryFilter(0, "")
+    data object Uncategorized : CategoryFilter(1, "")
+    class Is(categoryId: String) : CategoryFilter(2, categoryId) {
+        override fun equals(other: kotlin.Any?) = other is Is && other.id == id
+        override fun hashCode() = id.hashCode()
+    }
+}
+
+/** Everything the all-transactions screen can filter by. Dates are epoch ms; [toEpochMs] is exclusive. */
+data class TransactionFilter(
+    val fromEpochMs: Long = Long.MIN_VALUE,
+    val toEpochMs: Long = Long.MAX_VALUE,
+    val accountId: String? = null,
+    val category: CategoryFilter = CategoryFilter.Any,
+    val kind: EntryKind? = null,
+    val search: String = "",
+)
+
+/** Turns typed text into a LIKE pattern: "%text%", with the wildcards % and _ (and the escape !) made literal. */
+fun searchPattern(search: String): String {
+    val text = search.trim()
+    if (text.isEmpty()) return ""
+    val escaped = buildString {
+        for (ch in text) {
+            if (ch == '!' || ch == '%' || ch == '_') append('!')
+            append(ch)
+        }
+    }
+    return "%$escaped%"
 }

@@ -7,6 +7,31 @@ import androidx.room.OnConflictStrategy
 import androidx.room.Query
 import androidx.room.RoomDatabase
 
+/**
+ * Shared joins + filter for the all-transactions screen. Parameters:
+ * :fromEpochMs/:toEpochMs date range (to is exclusive); :accountId null = all;
+ * :categoryMode 0 = any, 1 = uncategorized only, 2 = exactly :categoryId; :kind null = both;
+ * :pattern '' = no search, else a LIKE pattern (with % _ ! escaped by '!') matched against the note,
+ * category, account, and (for reversals) the original entry's note. LIKE is case-insensitive for ASCII.
+ */
+private const val TRANSACTION_FILTER = """
+    FROM ledger_entries AS e
+    JOIN accounts AS a ON a.id = e.accountId
+    LEFT JOIN categories AS c ON c.id = e.categoryId
+    LEFT JOIN ledger_entries AS original ON original.id = e.reversesEntryId
+    WHERE e.occurredAtEpochMs >= :fromEpochMs AND e.occurredAtEpochMs < :toEpochMs
+      AND (:accountId IS NULL OR e.accountId = :accountId)
+      AND (:categoryMode = 0
+           OR (:categoryMode = 1 AND e.categoryId IS NULL)
+           OR (:categoryMode = 2 AND e.categoryId = :categoryId))
+      AND (:kind IS NULL OR e.kind = :kind)
+      AND (:pattern = ''
+           OR e.note LIKE :pattern ESCAPE '!'
+           OR c.name LIKE :pattern ESCAPE '!'
+           OR a.name LIKE :pattern ESCAPE '!'
+           OR original.note LIKE :pattern ESCAPE '!')
+"""
+
 /** Current schema version. Backups record it so a restore can check compatibility. */
 const val LEDGER_SCHEMA_VERSION = 5
 
@@ -112,6 +137,18 @@ interface LedgerDao {
     @Insert(onConflict = OnConflictStrategy.ABORT)
     suspend fun insertAuditEvent(event: AuditEventEntity)
 
+    @Query("SELECT COUNT(*) FROM accounts WHERE name = :name COLLATE NOCASE AND id != :excludeId")
+    suspend fun countAccountsNamed(name: String, excludeId: String): Int
+
+    @Query("SELECT COUNT(*) FROM ledger_entries WHERE accountId = :accountId")
+    suspend fun entryCount(accountId: String): Int
+
+    @Query("UPDATE accounts SET name = :name, currencyCode = :currencyCode, updatedAtEpochMs = :nowEpochMs WHERE id = :accountId")
+    suspend fun updateAccountDetails(accountId: String, name: String, currencyCode: String, nowEpochMs: Long): Int
+
+    @Query("DELETE FROM accounts WHERE id = :accountId")
+    suspend fun deleteAccount(accountId: String): Int
+
     @Query("UPDATE accounts SET showInDefaultCurrency = :show, updatedAtEpochMs = :nowEpochMs WHERE id = :accountId")
     suspend fun setShowInDefaultCurrency(accountId: String, show: Boolean, nowEpochMs: Long): Int
 
@@ -175,4 +212,27 @@ interface LedgerDao {
 
     @Insert(onConflict = OnConflictStrategy.ABORT)
     suspend fun insertAuditEvents(events: List<AuditEventEntity>)
+
+    @Query(
+        "SELECT e.*, a.name AS accountName, c.name AS categoryName, " +
+            "(SELECT r.id FROM ledger_entries AS r WHERE r.reversesEntryId = e.id) AS reversedByEntryId, " +
+            "original.note AS originalNote " + TRANSACTION_FILTER +
+            " ORDER BY e.occurredAtEpochMs DESC, e.createdAtEpochMs DESC LIMIT :limit",
+    )
+    fun observeTransactions(
+        fromEpochMs: Long, toEpochMs: Long, accountId: String?, categoryMode: Int, categoryId: String,
+        kind: EntryKind?, pattern: String, limit: Int,
+    ): kotlinx.coroutines.flow.Flow<List<TransactionRow>>
+
+    @Query(
+        "SELECT e.currencyCode AS currencyCode, " +
+            "COALESCE(SUM(CASE WHEN e.kind = 'INCOME' THEN e.amountMinor ELSE 0 END), 0) AS incomeMinor, " +
+            "COALESCE(SUM(CASE WHEN e.kind = 'EXPENSE' THEN -e.amountMinor ELSE 0 END), 0) AS expenseMinor, " +
+            "COUNT(*) AS entryCount " + TRANSACTION_FILTER +
+            " GROUP BY e.currencyCode ORDER BY e.currencyCode",
+    )
+    fun observeTransactionTotals(
+        fromEpochMs: Long, toEpochMs: Long, accountId: String?, categoryMode: Int, categoryId: String,
+        kind: EntryKind?, pattern: String,
+    ): kotlinx.coroutines.flow.Flow<List<CurrencyTotals>>
 }

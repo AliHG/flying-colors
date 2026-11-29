@@ -7,6 +7,7 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
 import org.junit.After
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Assert.fail
@@ -216,5 +217,117 @@ class LedgerRepositoryTest {
             }
         }
         assertEquals(0, repo.observeManualRates().first().size)
+    }
+
+    // --- All-transactions filters ---
+
+    /** Cash (USD) and Bank (EUR) with categorized, uncategorized and reversed entries over two months. */
+    private suspend fun filterFixture(): Map<String, String> {
+        repo.createAccount("Cash", "USD", 1L)
+        repo.createAccount("Bank", "EUR", 1L)
+        val ids = db.ledgerDao().accounts().associate { it.name to it.id }
+        val food = repo.createCategory("Food & groceries", EntryKind.EXPENSE, 1L)
+        val salary = repo.createCategory("Salary", EntryKind.INCOME, 1L)
+        val oct = java.time.LocalDate.of(2026, 10, 15).atStartOfDay(java.time.ZoneOffset.UTC).toInstant().toEpochMilli()
+        val nov = java.time.LocalDate.of(2026, 11, 15).atStartOfDay(java.time.ZoneOffset.UTC).toInstant().toEpochMilli()
+        repo.recordEntry(ids.getValue("Cash"), EntryKind.INCOME, 2550, "USD", salary.id, "November pay", nov)
+        repo.recordEntry(ids.getValue("Cash"), EntryKind.EXPENSE, 1025, "USD", food.id, "Groceries 50% off", nov + 1)
+        repo.recordEntry(ids.getValue("Cash"), EntryKind.EXPENSE, 100, "USD", null, "hh", nov + 2)
+        repo.recordEntry(ids.getValue("Bank"), EntryKind.EXPENSE, 4000, "EUR", null, "Rent", oct)
+        val hh = db.ledgerDao().allEntries().first { it.note == "hh" }.id
+        repo.reverseEntry(hh, nov + 3)
+        return ids + mapOf("food" to food.id, "nov" to nov.toString(), "oct" to oct.toString())
+    }
+
+    private suspend fun notes(filter: TransactionFilter) = repo.observeTransactions(filter).first().map {
+        if (it.entry.reversesEntryId != null) "rev:" + it.originalNote else it.entry.note
+    }
+
+    @Test fun allTransactionsNewestFirstAcrossAccounts() = runBlocking {
+        filterFixture()
+        assertEquals(listOf("rev:hh", "hh", "Groceries 50% off", "November pay", "Rent"), notes(TransactionFilter()))
+    }
+
+    @Test fun filtersByAccountCategoryKindAndDate() = runBlocking {
+        val f = filterFixture()
+        assertEquals(listOf("Rent"), notes(TransactionFilter(accountId = f.getValue("Bank"))))
+        assertEquals(listOf("Groceries 50% off"), notes(TransactionFilter(category = CategoryFilter.Is(f.getValue("food")))))
+        assertEquals(listOf("rev:hh", "hh", "Rent"), notes(TransactionFilter(category = CategoryFilter.Uncategorized)))
+        assertEquals(listOf("November pay"), notes(TransactionFilter(kind = EntryKind.INCOME)))
+        val oct = f.getValue("oct").toLong()
+        assertEquals(listOf("Rent"), notes(TransactionFilter(fromEpochMs = oct, toEpochMs = oct + 1)))
+    }
+
+    @Test fun searchMatchesNotesCategoriesAccountsAndIsLiteral() = runBlocking {
+        filterFixture()
+        assertEquals(listOf("November pay"), notes(TransactionFilter(search = "NOVEMBER")))  // case-insensitive
+        assertEquals(listOf("Groceries 50% off"), notes(TransactionFilter(search = "food")))  // category name
+        assertEquals(listOf("Rent"), notes(TransactionFilter(search = "bank")))               // account name
+        assertEquals(listOf("rev:hh", "hh"), notes(TransactionFilter(search = "hh")))         // reversal via its original
+        assertEquals(listOf("Groceries 50% off"), notes(TransactionFilter(search = "50%")))   // % is literal
+        assertEquals(emptyList<String>(), notes(TransactionFilter(search = "_")))             // _ is literal, not "any char"
+    }
+
+    @Test fun totalsArePerCurrencyAndReversalsNetOut() = runBlocking {
+        filterFixture()
+        val totals = repo.observeTransactionTotals(TransactionFilter()).first().associateBy { it.currencyCode }
+        assertEquals(setOf("EUR", "USD"), totals.keys)
+        assertEquals(2550L, totals.getValue("USD").incomeMinor)
+        assertEquals(1025L, totals.getValue("USD").expenseMinor) // hh and its reversal cancel
+        assertEquals(4, totals.getValue("USD").entryCount)
+        assertEquals(4000L, totals.getValue("EUR").expenseMinor)
+    }
+
+    // --- Account editing rules ---
+
+    @Test fun renameMustBeUniqueIgnoringCase() = runBlocking {
+        repo.createAccount("Cash", "USD", 1L)
+        repo.createAccount("Bank", "EUR", 1L)
+        val bank = db.ledgerDao().accounts().first { it.name == "Bank" }.id
+        try {
+            repo.updateAccount(bank, "cash", "EUR", 2L)
+            fail("Duplicate name should be rejected")
+        } catch (expected: IllegalArgumentException) {
+        }
+        try {
+            repo.createAccount("BANK", "USD", 2L)
+            fail("Duplicate name should be rejected on create too")
+        } catch (expected: IllegalArgumentException) {
+        }
+        repo.updateAccount(bank, "Savings", "EUR", 3L)
+        assertEquals(setOf("Cash", "Savings"), db.ledgerDao().accounts().map { it.name }.toSet())
+    }
+
+    @Test fun currencyChangesOnlyWhileEmpty() = runBlocking {
+        repo.createAccount("Cash", "USD", 1L)
+        val id = onlyAccount().id
+        repo.updateAccount(id, "Cash", "SAR", 2L)
+        assertEquals("SAR", onlyAccount().currencyCode)
+        repo.recordEntry(id, EntryKind.INCOME, 500, "SAR", null, "", 3L)
+        try {
+            repo.updateAccount(id, "Cash", "USD", 4L)
+            fail("Currency change with entries should be rejected")
+        } catch (expected: IllegalArgumentException) {
+        }
+        assertEquals("SAR", onlyAccount().currencyCode)
+        assertTrue(repo.checkBalance(id).isConsistent)
+    }
+
+    @Test fun onlyEmptyNonLastAccountsCanBeDeleted() = runBlocking {
+        repo.createAccount("Cash", "USD", 1L)
+        repo.createAccount("Spare", "EUR", 1L)
+        val ids = db.ledgerDao().accounts().associate { it.name to it.id }
+        repo.recordEntry(ids.getValue("Cash"), EntryKind.INCOME, 500, "USD", null, "", 2L)
+
+        assertTrue(repo.deleteBlocker(ids.getValue("Cash"))!!.contains("entries"))
+        try {
+            repo.deleteAccount(ids.getValue("Cash"), 3L)
+            fail("Account with entries should not be deletable")
+        } catch (expected: IllegalArgumentException) {
+        }
+        assertNull(repo.deleteBlocker(ids.getValue("Spare")))
+        repo.deleteAccount(ids.getValue("Spare"), 4L)
+        assertEquals(listOf("Cash"), db.ledgerDao().accounts().map { it.name })
+        assertTrue(repo.deleteBlocker(ids.getValue("Cash"))!!.isNotEmpty()) // last one (and has entries)
     }
 }
