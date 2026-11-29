@@ -61,6 +61,9 @@ interface LedgerDao {
     @Query("SELECT * FROM accounts ORDER BY name")
     suspend fun accounts(): List<AccountEntity>
 
+    @Query("SELECT currencyCode FROM accounts WHERE id = :accountId")
+    suspend fun accountCurrency(accountId: String): String?
+
     @Query("SELECT COUNT(*) FROM accounts")
     suspend fun accountCount(): Int
 

@@ -20,3 +20,6 @@ captures/
 
 # Shared debug key is intentionally committed (debug builds only)
 !app/debug.keystore
+
+# Private working notes (reference legacy-app investigation; keep out of the public repo)
+CLAUDE_HANDOVER.md

@@ -37,11 +37,13 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.input.KeyboardCapitalization
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import com.alihg.flyingcolors.data.AccountEntity
 import com.alihg.flyingcolors.data.LedgerDatabaseFactory
 import com.alihg.flyingcolors.data.LedgerRepository
 import com.alihg.flyingcolors.data.MAX_ACCOUNT_NAME_LENGTH
+import com.alihg.flyingcolors.data.MAX_NOTE_LENGTH
 import com.alihg.flyingcolors.data.isValidCurrencyCode
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
@@ -70,6 +72,7 @@ private fun FlyingColorsApp(
 ) {
     val accountList by accounts.collectAsState(initial = emptyList())
     var showAddAccount by remember { mutableStateOf(false) }
+    var transactionAccount by remember { mutableStateOf<AccountEntity?>(null) }
 
     // Check the database itself, not the Flow's initial empty list, so restarts don't add duplicates.
     LaunchedEffect(Unit) {
@@ -90,7 +93,9 @@ private fun FlyingColorsApp(
                     Text("Local-first ledger", style = MaterialTheme.typography.titleLarge)
                     Text("Encrypted local data. Currency rates and backup come next.")
                 }
-                items(accountList, key = { it.id }) { account -> AccountCard(account) }
+                items(accountList, key = { it.id }) { account ->
+                    AccountCard(account, onRecordTransaction = { transactionAccount = account })
+                }
                 item {
                     Button(
                         onClick = { showAddAccount = true },
@@ -111,6 +116,25 @@ private fun FlyingColorsApp(
                         repository.createAccount(name, currency, System.currentTimeMillis())
                     }
                     showAddAccount = false
+                },
+            )
+        }
+
+        transactionAccount?.let { account ->
+            RecordTransactionDialog(
+                account = account,
+                onDismiss = { transactionAccount = null },
+                onSave = { amountMinor, note ->
+                    withContext(Dispatchers.IO) {
+                        repository.recordEntry(
+                            accountId = account.id,
+                            amountMinor = amountMinor,
+                            currencyCode = account.currencyCode,
+                            note = note,
+                            nowEpochMs = System.currentTimeMillis(),
+                        )
+                    }
+                    transactionAccount = null
                 },
             )
         }
@@ -203,13 +227,89 @@ private fun AddAccountDialog(
 }
 
 @Composable
-private fun AccountCard(account: AccountEntity) {
+private fun AccountCard(account: AccountEntity, onRecordTransaction: () -> Unit) {
     Card(modifier = Modifier.fillMaxWidth()) {
         Column(modifier = Modifier.padding(16.dp)) {
             Text(account.name, style = MaterialTheme.typography.titleMedium)
             Text(formatMoney(account.balanceMinor, account.currencyCode))
+            Button(
+                onClick = onRecordTransaction,
+                modifier = Modifier.padding(top = 12.dp).testTag("record_transaction_${account.id}"),
+            ) { Text("Record transaction") }
         }
     }
+}
+
+@Composable
+private fun RecordTransactionDialog(
+    account: AccountEntity,
+    onDismiss: () -> Unit,
+    onSave: suspend (amountMinor: Long, note: String) -> Unit,
+) {
+    var amount by remember { mutableStateOf("") }
+    var note by remember { mutableStateOf("") }
+    var isIncome by remember { mutableStateOf(false) }
+    var saving by remember { mutableStateOf(false) }
+    var saveError by remember { mutableStateOf<String?>(null) }
+    val scope = rememberCoroutineScope()
+    val parsedMinor = amountToMinor(amount, account.currencyCode)
+    val canSave = !saving && parsedMinor != null && parsedMinor > 0
+
+    AlertDialog(
+        onDismissRequest = { if (!saving) onDismiss() },
+        title = { Text("Record transaction") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                Text(account.name + " · " + account.currencyCode)
+                OutlinedTextField(
+                    value = amount,
+                    onValueChange = { amount = it; saveError = null },
+                    label = { Text("Amount") },
+                    placeholder = { Text("0.00") },
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                    singleLine = true,
+                    isError = amount.isNotEmpty() && parsedMinor == null,
+                    supportingText = {
+                        if (amount.isNotEmpty() && parsedMinor == null) Text("Enter a positive amount.")
+                    },
+                    modifier = Modifier.fillMaxWidth().testTag("transaction_amount"),
+                )
+                OutlinedTextField(
+                    value = note,
+                    onValueChange = { note = it.take(MAX_NOTE_LENGTH); saveError = null },
+                    label = { Text("Note") },
+                    placeholder = { Text("Optional") },
+                    modifier = Modifier.fillMaxWidth().testTag("transaction_note"),
+                )
+                Button(
+                    onClick = { isIncome = !isIncome },
+                    modifier = Modifier.testTag("transaction_type"),
+                ) { Text(if (isIncome) "Income" else "Expense") }
+                saveError?.let { Text(it, color = MaterialTheme.colorScheme.error) }
+            }
+        },
+        confirmButton = {
+            TextButton(
+                enabled = canSave,
+                onClick = {
+                    saving = true
+                    scope.launch {
+                        try {
+                            val signedAmount = checkNotNull(parsedMinor).let { if (isIncome) it else -it }
+                            onSave(signedAmount, note)
+                        } catch (e: Exception) {
+                            saveError = e.message ?: "Couldn't save the transaction."
+                            saving = false
+                        }
+                    }
+                },
+                modifier = Modifier.testTag("transaction_save"),
+            ) { Text("Save") }
+        },
+        dismissButton = {
+            TextButton(enabled = !saving, onClick = onDismiss) { Text("Cancel") }
+        },
+    )
 }
 
 /** Turns stored minor units into display money, e.g. 1050 + USD -> "$10.50", 1050 + JPY -> "¥1,050". */
@@ -224,3 +324,13 @@ private fun formatMoney(amountMinor: Long, currencyCode: String): String {
     }
     return format.format(BigDecimal.valueOf(amountMinor, digits))
 }
+
+private fun amountToMinor(input: String, currencyCode: String): Long? = runCatching {
+    val currency = Currency.getInstance(currencyCode)
+    val fractionDigits = currency.defaultFractionDigits.coerceAtLeast(0)
+    // Many keyboards/locales type "10,50"; accept a comma as the decimal separator.
+    BigDecimal(input.trim().replace(',', '.'))
+        .movePointRight(fractionDigits)
+        .longValueExact()
+        .takeIf { it > 0L }
+}.getOrNull()

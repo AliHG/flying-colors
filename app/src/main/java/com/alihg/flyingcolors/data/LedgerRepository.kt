@@ -51,7 +51,12 @@ class LedgerRepository(private val database: LedgerDatabase) {
         nowEpochMs: Long,
     ) {
         require(amountMinor != 0L) { "An entry must change the balance." }
+        require(note.trim().length <= MAX_NOTE_LENGTH) { "Note is too long." }
         database.withTransaction {
+            val accountCurrency = checkNotNull(dao.accountCurrency(accountId)) { "Account does not exist." }
+            require(currencyCode.trim().uppercase() == accountCurrency) {
+                "Entry currency $currencyCode doesn't match account currency $accountCurrency."
+            }
             check(dao.applyBalanceDelta(accountId, amountMinor, nowEpochMs) == 1) {
                 "Account does not exist."
             }
@@ -79,6 +84,7 @@ class LedgerRepository(private val database: LedgerDatabase) {
 }
 
 const val MAX_ACCOUNT_NAME_LENGTH = 40
+const val MAX_NOTE_LENGTH = 250
 
 /**
  * Real ISO 4217 codes known to the platform, minus the testing/"no currency" codes.
