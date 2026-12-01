@@ -30,6 +30,11 @@ enum class RateOrigin { SAME_CURRENCY, MANUAL, DOWNLOADED }
 
 data class Conversion(val amountMinor: Long, val origin: RateOrigin)
 
+/** 1 unit of the source currency = [numerator] / [denominator] units of the target currency. */
+data class Rate(val numerator: BigDecimal, val denominator: BigDecimal, val origin: RateOrigin) {
+    val value: BigDecimal get() = numerator.divide(denominator, MathContext.DECIMAL128)
+}
+
 /** Sum of several amounts in one currency, plus any currencies that couldn't be converted. */
 data class ConvertedTotal(
     val amountMinor: Long,
@@ -41,34 +46,51 @@ data class ConvertedTotal(
 
 object ExchangeRates {
     /**
-     * Converts [amountMinor] of [from] into minor units of [to]. Order of preference:
+     * The rate used between [from] and [to]: 1 [from] = value [to]. Order of preference:
      * 1. your manual rate for exactly this pair, in either direction (1 from = r to, or 1 to = r from);
      * 2. two of your manual rates chained through a currency they share, e.g. USD->SAR and EUR->SAR give
      *    USD->EUR = 3.8 / 4.1 (if several currencies could link them, the alphabetically first is used);
      * 3. the downloaded table, cross-rated through its base currency.
-     * Exact decimals, rounded half-even once at the end to [to]'s decimal places. Null if no rate exists.
+     * Null if no rate exists.
      */
-    fun convert(amountMinor: Long, from: String, to: String, sources: RateSources): Conversion? {
-        if (from == to) return Conversion(amountMinor, RateOrigin.SAME_CURRENCY)
-        val major = BigDecimal.valueOf(amountMinor, fractionDigits(from))
+    fun rateFor(from: String, to: String, sources: RateSources): Rate? {
+        if (from == to) return Rate(BigDecimal.ONE, BigDecimal.ONE, RateOrigin.SAME_CURRENCY)
 
-        manualFactor(from, to, sources.manual)?.let {
-            return Conversion(round(major.multiply(it), to), RateOrigin.MANUAL)
-        }
+        manualFactor(from, to, sources.manual)?.let { return Rate(it, BigDecimal.ONE, RateOrigin.MANUAL) }
         val pivots = sources.manual.flatMap { listOf(it.base, it.quote) }.toSortedSet() - setOf(from, to)
         for (pivot in pivots) {
             val first = manualFactor(from, pivot, sources.manual) ?: continue
             val second = manualFactor(pivot, to, sources.manual) ?: continue
-            return Conversion(round(major.multiply(first).multiply(second), to), RateOrigin.MANUAL)
+            return Rate(first.multiply(second), BigDecimal.ONE, RateOrigin.MANUAL)
         }
 
         val table = sources.table ?: return null
         val fromRate = rateOf(from, table) ?: return null
         val toRate = rateOf(to, table) ?: return null
-        return Conversion(
-            round(major.multiply(toRate).divide(fromRate, MathContext.DECIMAL128), to),
-            RateOrigin.DOWNLOADED,
-        )
+        return Rate(toRate, fromRate, RateOrigin.DOWNLOADED)
+    }
+
+    /**
+     * Converts [amountMinor] of [from] into minor units of [to] using [rateFor].
+     * Exact decimals, rounded half-even once at the end to [to]'s decimal places. Null if no rate exists.
+     */
+    fun convert(amountMinor: Long, from: String, to: String, sources: RateSources): Conversion? {
+        if (from == to) return Conversion(amountMinor, RateOrigin.SAME_CURRENCY)
+        val rate = rateFor(from, to, sources) ?: return null
+        return Conversion(applyRate(amountMinor, from, to, rate.numerator, rate.denominator), rate.origin)
+    }
+
+    /** [amountMinor] of [from] times numerator/denominator, in minor units of [to]; dividing comes last. */
+    fun applyRate(
+        amountMinor: Long,
+        from: String,
+        to: String,
+        numerator: BigDecimal,
+        denominator: BigDecimal = BigDecimal.ONE,
+    ): Long {
+        val product = BigDecimal.valueOf(amountMinor, fractionDigits(from)).multiply(numerator)
+        val exact = if (denominator.compareTo(BigDecimal.ONE) == 0) product else product.divide(denominator, MathContext.DECIMAL128)
+        return round(exact, to)
     }
 
     /** How many [b] one [a] is worth by your manual rates for exactly this pair (either direction), or null. */

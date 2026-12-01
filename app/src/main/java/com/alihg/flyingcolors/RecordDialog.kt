@@ -46,7 +46,7 @@ import com.alihg.flyingcolors.data.EntryDraft
 import com.alihg.flyingcolors.data.EntryKind
 import com.alihg.flyingcolors.data.MAX_CATEGORY_NAME_LENGTH
 import com.alihg.flyingcolors.data.MAX_NOTE_LENGTH
-import com.alihg.flyingcolors.rates.ExchangeRates
+import com.alihg.flyingcolors.rates.RateSources
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.launch
 import java.math.BigDecimal
@@ -92,8 +92,8 @@ private val dialogDateFormat = DateTimeFormatter.ofLocalizedDate(FormatStyle.MED
 /**
  * Record an expense, an income, or a transfer from [account] to another account. Any date can be chosen
  * (default today); the time of day is taken from when it's saved. For a transfer between currencies the
- * received amount is prefilled from your rate (or the downloaded one) and can be changed to what actually
- * arrived; once you edit it, it stops following the sent amount. [draft] prefills everything for "Copy".
+ * exchange rate (yours, or else the downloaded one) is shown and fills in the received amount. Either can
+ * be changed for this transfer only; see [transferQuote]. [draft] prefills everything for "Copy".
  */
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
@@ -123,8 +123,15 @@ fun RecordTransactionDialog(
     var date by remember { mutableStateOf(LocalDate.now(zone)) }
     var pickingDate by remember { mutableStateOf(false) }
     var toAccountId by remember { mutableStateOf(draft?.toAccountId ?: others.firstOrNull()?.id) }
-    var received by remember { mutableStateOf("") }
-    var receivedEdited by remember { mutableStateOf(draft?.receivedMinor != null) }
+    // What the user last changed on a cross-currency transfer. A copy keeps the amount that was copied.
+    var basis by remember {
+        mutableStateOf<TransferBasis>(
+            draft?.receivedMinor?.let { minor ->
+                others.firstOrNull { it.id == draft.toAccountId }
+                    ?.let { TransferBasis.CustomReceived(minorToText(minor, it.currencyCode)) }
+            } ?: TransferBasis.DefaultRate,
+        )
+    }
     var addingCategory by remember { mutableStateOf(false) }
     var newCategoryName by remember { mutableStateOf("") }
     var saving by remember { mutableStateOf(false) }
@@ -136,25 +143,10 @@ fun RecordTransactionDialog(
     val sources = LocalRateSources.current
 
     val parsed = parseAmount(amount, account.currencyCode)
-    val parsedReceived = if (crossCurrency) parseAmount(received, toAccount!!.currencyCode) else null
-
-    // Prefill the received amount from the rate until the user types their own.
-    LaunchedEffect(draft) {
-        if (draft?.receivedMinor != null && draft.toAccountId != null) {
-            val currency = allAccounts.firstOrNull { it.id == draft.toAccountId }?.currencyCode
-            if (currency != null) received = minorToText(draft.receivedMinor, currency)
-        }
-    }
-    LaunchedEffect(parsed.minor, toAccountId, crossCurrency, sources) {
-        if (crossCurrency && !receivedEdited) {
-            val sent = parsed.minor
-            received = if (sent == null) {
-                ""
-            } else {
-                ExchangeRates.convert(sent, account.currencyCode, toAccount!!.currencyCode, sources)
-                    ?.let { minorToText(it.amountMinor, toAccount.currencyCode) } ?: ""
-            }
-        }
+    val quote = if (crossCurrency) {
+        transferQuote(parsed.minor, account.currencyCode, toAccount!!.currencyCode, sources, basis)
+    } else {
+        null
     }
 
     val entryKind = if (mode == Mode.INCOME) EntryKind.INCOME else EntryKind.EXPENSE
@@ -166,7 +158,7 @@ fun RecordTransactionDialog(
         null
     }
     val canSave = !saving && parsed.minor != null && when (mode) {
-        Mode.TRANSFER -> toAccount != null && (!crossCurrency || parsedReceived?.minor != null)
+        Mode.TRANSFER -> toAccount != null && (!crossCurrency || quote?.receivedMinor != null)
         else -> true
     }
 
@@ -202,7 +194,12 @@ fun RecordTransactionDialog(
                         label = "To account",
                         selected = toAccount,
                         options = others,
-                        onSelected = { toAccountId = it.id; receivedEdited = false },
+                        onSelected = {
+                            if (it.id != toAccountId) {
+                                toAccountId = it.id
+                                basis = TransferBasis.DefaultRate // a rate typed for one pair doesn't fit another
+                            }
+                        },
                     )
                 }
 
@@ -218,18 +215,42 @@ fun RecordTransactionDialog(
                     modifier = Modifier.fillMaxWidth().testTag("transaction_amount"),
                 )
 
-                if (crossCurrency) {
+                if (quote != null) {
+                    val from = account.currencyCode
+                    val to = toAccount!!.currencyCode
                     OutlinedTextField(
-                        value = received,
-                        onValueChange = { received = it; receivedEdited = true; saveError = null },
-                        label = { Text("Amount received (${toAccount!!.currencyCode})") },
+                        value = quote.rateText,
+                        onValueChange = { basis = TransferBasis.CustomRate(it); saveError = null },
+                        label = { Text("Exchange rate: 1 $from in $to") },
+                        prefix = { Text("1 $from = ") },
+                        suffix = { Text(" $to") },
                         keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
                         singleLine = true,
-                        isError = parsedReceived?.error != null,
+                        isError = quote.rateError != null,
+                        supportingText = { Text(quote.rateError ?: rateSourceText(quote.source, sources)) },
+                        modifier = Modifier.fillMaxWidth().testTag("transfer_rate"),
+                    )
+                    if (basis != TransferBasis.DefaultRate) {
+                        TextButton(
+                            onClick = { basis = TransferBasis.DefaultRate; saveError = null },
+                            modifier = Modifier.testTag("transfer_rate_reset"),
+                        ) { Text("Use the default rate") }
+                    }
+                    OutlinedTextField(
+                        value = quote.receivedText,
+                        onValueChange = { basis = TransferBasis.CustomReceived(it); saveError = null },
+                        label = { Text("Amount received ($to)") },
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                        singleLine = true,
+                        isError = quote.receivedError != null,
                         supportingText = {
                             Text(
-                                parsedReceived?.error
-                                    ?: if (receivedEdited) "As entered by you" else "From the exchange rate; change it to what actually arrived",
+                                quote.receivedError
+                                    ?: if (basis is TransferBasis.CustomReceived) {
+                                        "As entered by you"
+                                    } else {
+                                        "From the rate; change it to what actually arrived"
+                                    },
                             )
                         },
                         modifier = Modifier.fillMaxWidth().testTag("transfer_received"),
@@ -310,7 +331,7 @@ fun RecordTransactionDialog(
                         Mode.TRANSFER -> RecordRequest.Transfer(
                             toAccountId = checkNotNull(toAccount).id,
                             sentMinor = sent,
-                            receivedMinor = if (crossCurrency) checkNotNull(parsedReceived?.minor) else sent,
+                            receivedMinor = if (crossCurrency) checkNotNull(quote?.receivedMinor) else sent,
                             note = note,
                             occurredAtEpochMs = occurredAt,
                         )
@@ -351,6 +372,20 @@ fun RecordTransactionDialog(
             DatePicker(state = state)
         }
     }
+}
+
+private fun rateSourceText(source: QuoteSource, sources: RateSources): String = when (source) {
+    QuoteSource.YOUR_RATE -> "Your rate from Settings"
+    QuoteSource.ONLINE_RATE -> "Online rate" + (
+        sources.table?.let {
+            ", updated " + dialogDateFormat.format(
+                Instant.ofEpochMilli(it.providerUpdatedAtEpochMs).atZone(ZoneId.systemDefault()).toLocalDate(),
+            )
+        } ?: ""
+        )
+    QuoteSource.TYPED_RATE -> "Changed for this transfer only"
+    QuoteSource.FROM_RECEIVED -> "Worked out from the amount received"
+    QuoteSource.NO_RATE -> "No rate available. Type one, or the amount received."
 }
 
 @Composable
