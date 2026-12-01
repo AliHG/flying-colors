@@ -52,6 +52,7 @@ import com.alihg.flyingcolors.data.BalanceCheck
 import com.alihg.flyingcolors.data.HISTORY_LIMIT
 import com.alihg.flyingcolors.data.EntryKind
 import com.alihg.flyingcolors.data.EntryWithCategory
+import com.alihg.flyingcolors.data.isTransfer
 import com.alihg.flyingcolors.data.LedgerRepository
 import com.alihg.flyingcolors.data.PeriodTotals
 import kotlinx.coroutines.Dispatchers
@@ -68,6 +69,7 @@ fun AccountDetailScreen(
     repository: LedgerRepository,
     onBack: () -> Unit,
     onRecordTransaction: (AccountEntity) -> Unit,
+    onCopy: (entryId: String) -> Unit = {},
 ) {
     BackHandler(onBack = onBack)
 
@@ -187,6 +189,7 @@ fun AccountDetailScreen(
     entries?.firstOrNull { it.entry.id == selectedEntryId }?.let { selected ->
         EntryDetailsDialog(
             row = selected,
+            onCopy = { selectedEntryId = null; onCopy(selected.entry.id) },
             onDismiss = { selectedEntryId = null },
             onReverse = {
                 withContext(Dispatchers.IO) { repository.reverseEntry(selected.entry.id, System.currentTimeMillis()) }
@@ -260,11 +263,13 @@ private fun BalanceMismatchCard(check: BalanceCheck, currencyCode: String) {
 
 private fun entryTitle(row: EntryWithCategory): String {
     val entry = row.entry
-    return if (row.isReversal) {
-        "Reversal: " + (row.originalNote?.ifBlank { null } ?: row.categoryName ?: entry.kind.label())
-    } else {
-        entry.note.ifBlank { row.categoryName ?: entry.kind.label() }
+    val base = when {
+        entry.kind == EntryKind.TRANSFER_OUT -> "Transfer to " + (row.transferAccountName ?: "another account")
+        entry.kind == EntryKind.TRANSFER_IN -> "Transfer from " + (row.transferAccountName ?: "another account")
+        row.isReversal -> row.originalNote?.ifBlank { null } ?: row.categoryName ?: entry.kind.label()
+        else -> entry.note.ifBlank { row.categoryName ?: entry.kind.label() }
     }
+    return if (row.isReversal) "Reversal: $base" else base
 }
 
 @Composable
@@ -317,6 +322,7 @@ internal fun EntryDetailsDialog(
     onDismiss: () -> Unit,
     onReverse: suspend () -> Unit,
     accountName: String? = null,
+    onCopy: (() -> Unit)? = null,
 ) {
     val entry = row.entry
     var confirming by remember(entry.id) { mutableStateOf(false) }
@@ -333,8 +339,13 @@ internal fun EntryDetailsDialog(
                 if (confirming) {
                     val undo = formatSignedMoney(-entry.amountMinor, entry.currencyCode)
                     Text(
-                        "This records a reversal of $undo that cancels this ${entry.kind.label().lowercase()}. " +
-                            "The original stays in your history, marked as reversed, and the balance changes by $undo.",
+                        if (entry.kind.isTransfer) {
+                            "This reverses both sides of the transfer (with ${row.transferAccountName ?: "the other account"}), " +
+                                "so the money goes back. Both originals stay in your history, marked as reversed."
+                        } else {
+                            "This records a reversal of $undo that cancels this ${entry.kind.label().lowercase()}. " +
+                                "The original stays in your history, marked as reversed, and the balance changes by $undo."
+                        },
                     )
                     Text(
                         "A reversal can't be undone. If you reverse by mistake, record the entry again.",
@@ -345,7 +356,10 @@ internal fun EntryDetailsDialog(
                     accountName?.let { DetailLine("Account", it) }
                     DetailLine("Amount", formatSignedMoney(entry.amountMinor, entry.currencyCode))
                     DetailLine("Type", entry.kind.label())
-                    DetailLine("Category", row.categoryName ?: "Uncategorized")
+                    row.transferAccountName?.let {
+                        DetailLine(if (entry.kind == EntryKind.TRANSFER_OUT) "To" else "From", it)
+                    }
+                    if (!entry.kind.isTransfer) DetailLine("Category", row.categoryName ?: "Uncategorized")
                     DetailLine("Date", formatEntryDate(entry.occurredAtEpochMs))
                     if (entry.note.isNotBlank()) DetailLine("Note", entry.note)
                     when {
@@ -358,6 +372,11 @@ internal fun EntryDetailsDialog(
                                 "Reversals can't be reversed.",
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
+                    }
+                }
+                if (!confirming && onCopy != null && !row.isReversal) {
+                    TextButton(onClick = onCopy, modifier = Modifier.testTag("copy_entry")) {
+                        Text(if (entry.kind.isTransfer) "Copy this transfer" else "Copy this entry")
                     }
                 }
                 error?.let { Text(it, color = MaterialTheme.colorScheme.error) }

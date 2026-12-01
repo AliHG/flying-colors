@@ -330,4 +330,98 @@ class LedgerRepositoryTest {
         assertEquals(listOf("Cash"), db.ledgerDao().accounts().map { it.name })
         assertTrue(repo.deleteBlocker(ids.getValue("Cash"))!!.isNotEmpty()) // last one (and has entries)
     }
+
+    // --- Dates, transfers, copy ---
+
+    private suspend fun cashAndBank(): Pair<String, String> {
+        repo.createAccount("Cash", "USD", 1L)
+        repo.createAccount("Bank", "SAR", 1L)
+        val ids = db.ledgerDao().accounts().associate { it.name to it.id }
+        repo.recordEntry(ids.getValue("Cash"), EntryKind.INCOME, 10000, "USD", null, "Pay", 5L)
+        return ids.getValue("Cash") to ids.getValue("Bank")
+    }
+
+    @Test fun entryKeepsChosenDateSeparateFromRecordedTime() = runBlocking {
+        repo.createAccount("Cash", "USD", 1L)
+        val id = onlyAccount().id
+        repo.recordEntry(id, EntryKind.EXPENSE, 500, "USD", null, "old", nowEpochMs = 9_000L, occurredAtEpochMs = 1_000L)
+        val e = db.ledgerDao().allEntries().single()
+        assertEquals(1_000L, e.occurredAtEpochMs)
+        assertEquals(9_000L, e.createdAtEpochMs)
+    }
+
+    @Test fun transferKindsCantBeRecordedAsPlainEntries() = runBlocking {
+        repo.createAccount("Cash", "USD", 1L)
+        try {
+            repo.recordEntry(onlyAccount().id, EntryKind.TRANSFER_OUT, 500, "USD", null, "", 1L)
+            fail("Plain transfer entries should be rejected")
+        } catch (expected: IllegalArgumentException) {
+        }
+    }
+
+    @Test fun crossCurrencyTransferMovesExactAmountsAndIsNotIncomeOrExpense() = runBlocking {
+        val (cash, bank) = cashAndBank()
+        repo.recordTransfer(cash, bank, sentMinor = 2000, receivedMinor = 7600, note = "to bank", nowEpochMs = 10L, occurredAtEpochMs = 10L)
+
+        assertEquals(8000L, repo.checkBalance(cash).storedMinor)
+        assertEquals(7600L, repo.checkBalance(bank).storedMinor)
+        assertTrue(repo.checkBalance(cash).isConsistent && repo.checkBalance(bank).isConsistent)
+
+        val legs = db.ledgerDao().allEntries().filter { it.transferGroupId != null }
+        assertEquals(setOf(EntryKind.TRANSFER_OUT, EntryKind.TRANSFER_IN), legs.map { it.kind }.toSet())
+        assertEquals(1, legs.map { it.transferGroupId }.toSet().size)
+
+        val totals = repo.observeMonthTotals(cash, 10L, java.time.ZoneOffset.UTC).first()
+        assertEquals(10000L, totals.incomeMinor) // only the pay; the transfer isn't income/expense
+        assertEquals(0L, totals.expenseMinor)
+
+        val cashRow = repo.observeEntries(cash).first().first { it.entry.kind == EntryKind.TRANSFER_OUT }
+        assertEquals("Bank", cashRow.transferAccountName)
+    }
+
+    @Test fun sameCurrencyTransferNeedsMatchingAmounts() = runBlocking {
+        repo.createAccount("Cash", "USD", 1L)
+        repo.createAccount("Wallet", "USD", 1L)
+        val ids = db.ledgerDao().accounts().associate { it.name to it.id }
+        try {
+            repo.recordTransfer(ids.getValue("Cash"), ids.getValue("Wallet"), 500, 400, "", 2L)
+            fail("Mismatched same-currency amounts should be rejected")
+        } catch (expected: IllegalArgumentException) {
+        }
+        try {
+            repo.recordTransfer(ids.getValue("Cash"), ids.getValue("Cash"), 500, 500, "", 2L)
+            fail("Transfer to the same account should be rejected")
+        } catch (expected: IllegalArgumentException) {
+        }
+        assertEquals(0, db.ledgerDao().allEntries().size)
+    }
+
+    @Test fun reversingEitherSideReversesTheWholeTransfer() = runBlocking {
+        val (cash, bank) = cashAndBank()
+        repo.recordTransfer(cash, bank, 2000, 7600, "", 10L)
+        val inSide = db.ledgerDao().allEntries().first { it.kind == EntryKind.TRANSFER_IN }
+        repo.reverseEntry(inSide.id, 20L)
+
+        assertEquals(10000L, repo.checkBalance(cash).storedMinor)
+        assertEquals(0L, repo.checkBalance(bank).storedMinor)
+        assertTrue(repo.checkBalance(cash).isConsistent && repo.checkBalance(bank).isConsistent)
+        val outSide = db.ledgerDao().allEntries().first { it.kind == EntryKind.TRANSFER_OUT && it.reversesEntryId == null }
+        try {
+            repo.reverseEntry(outSide.id, 30L)
+            fail("The other side is already reversed")
+        } catch (expected: IllegalArgumentException) {
+        }
+        // Validation of the whole ledger (as a backup would see it) still passes.
+        repo.exportSnapshot(40L).validate()
+    }
+
+    @Test fun copyDraftsStartFromTheSendingSide() = runBlocking {
+        val (cash, bank) = cashAndBank()
+        val pay = db.ledgerDao().allEntries().single()
+        assertEquals(EntryDraft(cash, EntryKind.INCOME, 10000, null, "Pay"), repo.draftFromEntry(pay.id))
+
+        repo.recordTransfer(cash, bank, 2000, 7600, "move", 10L)
+        val inSide = db.ledgerDao().allEntries().first { it.kind == EntryKind.TRANSFER_IN }
+        assertEquals(EntryDraft(cash, EntryKind.TRANSFER_OUT, 2000, null, "move", bank, 7600), repo.draftFromEntry(inSide.id))
+    }
 }

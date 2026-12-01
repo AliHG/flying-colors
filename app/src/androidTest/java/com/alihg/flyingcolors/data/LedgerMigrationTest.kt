@@ -192,4 +192,34 @@ class LedgerMigrationTest {
         helper.runMigrationsAndValidate(dbName, 5, true, *LEDGER_MIGRATIONS).close()
         InstrumentationRegistry.getInstrumentation().targetContext.deleteDatabase(dbName)
     }
+
+    @Test
+    fun migrate5To6_addsTransferLinkEmpty() {
+        helper.createDatabase(dbName, 5).apply {
+            execSQL("INSERT INTO accounts VALUES ('cash', 'Cash', 'USD', 1525, 1, 4, 0)")
+            execSQL("INSERT INTO ledger_entries VALUES ('e1', 'cash', 'INCOME', 2550, 'USD', NULL, 'Salary', 2, 2, NULL)")
+            execSQL("INSERT INTO ledger_entries VALUES ('e2', 'cash', 'EXPENSE', -1025, 'USD', NULL, 'Groceries', 3, 3, NULL)")
+            execSQL("INSERT INTO manual_rates VALUES ('USD', 'SAR', '3.8', 5)")
+            close()
+        }
+        val migrated = helper.runMigrationsAndValidate(dbName, 6, true, MIGRATION_5_6)
+        migrated.query("SELECT COUNT(*), COUNT(transferGroupId), SUM(amountMinor) FROM ledger_entries").use { c ->
+            c.moveToFirst(); assertEquals(2, c.getInt(0)); assertEquals(0, c.getInt(1)); assertEquals(1525L, c.getLong(2))
+        }
+        migrated.query("SELECT COUNT(*) FROM manual_rates").use { c -> c.moveToFirst(); assertEquals(1, c.getInt(0)) }
+        migrated.close()
+        InstrumentationRegistry.getInstrumentation().targetContext.deleteDatabase(dbName)
+    }
+
+    @Test
+    fun migrate1To6_fullPathValidates() {
+        helper.createDatabase(dbName, 1).apply {
+            execSQL("INSERT INTO accounts VALUES ('cash', 'Cash', 'USD', 1525, 1, 3)")
+            execSQL("INSERT INTO ledger_entries VALUES ('e1', 'cash', 2550, 'USD', 'Salary', 2, 2)")
+            execSQL("INSERT INTO ledger_entries VALUES ('e2', 'cash', -1025, 'USD', 'Groceries', 3, 3)")
+            close()
+        }
+        helper.runMigrationsAndValidate(dbName, 6, true, *LEDGER_MIGRATIONS).close()
+        InstrumentationRegistry.getInstrumentation().targetContext.deleteDatabase(dbName)
+    }
 }

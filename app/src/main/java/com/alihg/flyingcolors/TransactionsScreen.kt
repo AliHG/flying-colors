@@ -102,7 +102,7 @@ fun periodRange(
  */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun TransactionsScreen(repository: LedgerRepository, onBack: () -> Unit) {
+fun TransactionsScreen(repository: LedgerRepository, onBack: () -> Unit, onCopy: (entryId: String) -> Unit = {}) {
     BackHandler(onBack = onBack)
     val zone = ZoneId.systemDefault()
 
@@ -257,6 +257,7 @@ fun TransactionsScreen(repository: LedgerRepository, onBack: () -> Unit) {
         EntryDetailsDialog(
             row = selected.asEntryWithCategory(),
             accountName = selected.accountName,
+            onCopy = { selectedEntryId = null; onCopy(selected.entry.id) },
             onDismiss = { selectedEntryId = null },
             onReverse = {
                 withContext(Dispatchers.IO) { repository.reverseEntry(selected.entry.id, System.currentTimeMillis()) }

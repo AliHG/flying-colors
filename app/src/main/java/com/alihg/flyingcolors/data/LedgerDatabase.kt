@@ -33,7 +33,7 @@ private const val TRANSACTION_FILTER = """
 """
 
 /** Current schema version. Backups record it so a restore can check compatibility. */
-const val LEDGER_SCHEMA_VERSION = 5
+const val LEDGER_SCHEMA_VERSION = 6
 
 @Database(
     entities = [
@@ -76,7 +76,9 @@ interface LedgerDao {
         SELECT ledger_entries.*,
                categories.name AS categoryName,
                reversal.id AS reversedByEntryId,
-               original.note AS originalNote
+               original.note AS originalNote,
+               (SELECT pa.name FROM ledger_entries AS p JOIN accounts AS pa ON pa.id = p.accountId
+                 WHERE p.transferGroupId = ledger_entries.transferGroupId AND p.id != ledger_entries.id) AS transferAccountName
         FROM ledger_entries
         LEFT JOIN categories ON categories.id = ledger_entries.categoryId
         LEFT JOIN ledger_entries AS reversal ON reversal.reversesEntryId = ledger_entries.id
@@ -127,6 +129,10 @@ interface LedgerDao {
 
     @Query("SELECT * FROM ledger_entries WHERE id = :entryId")
     suspend fun entry(entryId: String): LedgerEntryEntity?
+
+    /** The other side of a transfer. */
+    @Query("SELECT * FROM ledger_entries WHERE transferGroupId = :groupId AND id != :excludeId LIMIT 1")
+    suspend fun transferPartner(groupId: String, excludeId: String): LedgerEntryEntity?
 
     @Query("SELECT EXISTS(SELECT 1 FROM ledger_entries WHERE reversesEntryId = :entryId)")
     suspend fun isReversed(entryId: String): Boolean
@@ -216,7 +222,9 @@ interface LedgerDao {
     @Query(
         "SELECT e.*, a.name AS accountName, c.name AS categoryName, " +
             "(SELECT r.id FROM ledger_entries AS r WHERE r.reversesEntryId = e.id) AS reversedByEntryId, " +
-            "original.note AS originalNote " + TRANSACTION_FILTER +
+            "original.note AS originalNote, " +
+            "(SELECT pa.name FROM ledger_entries AS p JOIN accounts AS pa ON pa.id = p.accountId " +
+            "WHERE p.transferGroupId = e.transferGroupId AND p.id != e.id) AS transferAccountName " + TRANSACTION_FILTER +
             " ORDER BY e.occurredAtEpochMs DESC, e.createdAtEpochMs DESC LIMIT :limit",
     )
     fun observeTransactions(

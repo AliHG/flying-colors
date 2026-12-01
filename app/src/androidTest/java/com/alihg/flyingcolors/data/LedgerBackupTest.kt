@@ -187,4 +187,26 @@ class LedgerBackupTest {
         restoreInto.replaceWith(LedgerSnapshotJson.decode(old), 400L)
         assertEquals(0, targetDb.ledgerDao().allManualRates().size)
     }
+
+    @Test fun transfersSurviveBackupAndBrokenTransfersAreRefused() = runBlocking {
+        buildSourceLedger()
+        val ids = sourceDb.ledgerDao().accounts().associate { it.name to it.id }
+        source.recordTransfer(ids.getValue("Cash"), ids.getValue("Bank"), 500, 460, "fx", 70L)
+        val file = LedgerBackupManager(context, source).createBackup(password, 100L)
+        restoreInto.replaceWith(LedgerBackupManager(context, restoreInto).readBackup(file, password), 200L)
+        val legs = targetDb.ledgerDao().allEntries().filter { it.transferGroupId != null }
+        assertEquals(2, legs.size)
+        for (account in targetDb.ledgerDao().accounts()) assertTrue(restoreInto.checkBalance(account.id).isConsistent)
+
+        val good = source.exportSnapshot(300L)
+        val oneSided = good.copy(
+            entries = good.entries.filterNot { it.kind == EntryKind.TRANSFER_IN },
+            accounts = good.accounts.map { if (it.name == "Bank") it.copy(balanceMinor = it.balanceMinor - 460) else it },
+        )
+        try {
+            oneSided.validate()
+            fail("A transfer with one side missing should be refused")
+        } catch (expected: InvalidBackupException) {
+        }
+    }
 }

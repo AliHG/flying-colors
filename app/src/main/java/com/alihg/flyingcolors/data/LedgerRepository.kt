@@ -49,6 +49,24 @@ class LedgerRepository(private val database: LedgerDatabase) {
 
     fun observeManualRates(): Flow<List<ManualRateEntity>> = dao.observeManualRates()
 
+    /**
+     * A prefilled form for "Copy": same account, type, amount, category and note (for a transfer: both
+     * accounts and both amounts, always starting from the sending side). The date is left for the user.
+     */
+    suspend fun draftFromEntry(entryId: String): EntryDraft = database.withTransaction {
+        val entry = checkNotNull(dao.entry(entryId)) { "Entry does not exist." }
+        require(entry.reversesEntryId == null) { "Reversals can't be copied." }
+        val group = entry.transferGroupId
+        if (group == null) {
+            EntryDraft(entry.accountId, entry.kind, kotlin.math.abs(entry.amountMinor), entry.categoryId, entry.note)
+        } else {
+            val partner = checkNotNull(dao.transferPartner(group, entry.id)) { "The other side of this transfer is missing." }
+            val out = if (entry.kind == EntryKind.TRANSFER_OUT) entry else partner
+            val into = if (out === entry) partner else entry
+            EntryDraft(out.accountId, EntryKind.TRANSFER_OUT, -out.amountMinor, null, out.note, into.accountId, into.amountMinor)
+        }
+    }
+
     /** Entries across all accounts matching [filter], newest first (capped at [limit]). */
     fun observeTransactions(filter: TransactionFilter, limit: Int = TRANSACTIONS_LIMIT): Flow<List<TransactionRow>> =
         dao.observeTransactions(
@@ -246,35 +264,51 @@ class LedgerRepository(private val database: LedgerDatabase) {
     /**
      * Cancels a posted entry without editing or deleting it: posts a new entry with the same kind,
      * category, account and date, the opposite amount, and a link back to the original.
-     * Reversal entry, balance change and audit event succeed or fail together.
+     * For a transfer, both sides are reversed together (the reversals share a new transfer id),
+     * so money never ends up "half moved". Everything succeeds or fails together.
      * Dated like the original so the pair nets to zero in that period's totals.
+     * Returns the reversal of [entryId].
      */
     suspend fun reverseEntry(entryId: String, nowEpochMs: Long): LedgerEntryEntity = database.withTransaction {
         val original = checkNotNull(dao.entry(entryId)) { "Entry does not exist." }
         require(original.reversesEntryId == null) { "A reversal can't be reversed. Record a new entry instead." }
         require(!dao.isReversed(entryId)) { "This entry has already been reversed." }
 
-        check(dao.applyBalanceDelta(original.accountId, -original.amountMinor, nowEpochMs) == 1) {
-            "Account does not exist."
+        val sides = if (original.transferGroupId == null) {
+            listOf(original)
+        } else {
+            val partner = checkNotNull(dao.transferPartner(original.transferGroupId, original.id)) {
+                "The other side of this transfer is missing."
+            }
+            require(!dao.isReversed(partner.id)) { "This transfer has already been reversed." }
+            listOf(original, partner)
         }
-        val reversal = original.copy(
-            id = UUID.randomUUID().toString(),
-            amountMinor = -original.amountMinor,
-            note = "",
-            createdAtEpochMs = nowEpochMs,
-            reversesEntryId = original.id,
-        )
-        // The unique index on reversesEntryId also stops a second reversal if two ever race.
-        dao.insertEntry(reversal)
-        dao.insertAuditEvent(
-            AuditEventEntity(UUID.randomUUID().toString(), reversal.id, "ledger_entry_reversed", 1, nowEpochMs),
-        )
-        reversal
+        val reversalGroup = original.transferGroupId?.let { UUID.randomUUID().toString() }
+        val reversals = sides.map { side ->
+            check(dao.applyBalanceDelta(side.accountId, -side.amountMinor, nowEpochMs) == 1) { "Account does not exist." }
+            val reversal = side.copy(
+                id = UUID.randomUUID().toString(),
+                amountMinor = -side.amountMinor,
+                note = "",
+                createdAtEpochMs = nowEpochMs,
+                reversesEntryId = side.id,
+                transferGroupId = reversalGroup,
+            )
+            // The unique index on reversesEntryId also stops a second reversal if two ever race.
+            dao.insertEntry(reversal)
+            dao.insertAuditEvent(
+                AuditEventEntity(UUID.randomUUID().toString(), reversal.id, "ledger_entry_reversed", 1, nowEpochMs),
+            )
+            reversal
+        }
+        reversals.first()
     }
 
     /**
      * Ledger entry, balance mutation, and audit event succeed or fail together.
      * [amountMinor] is the positive size of the entry; its sign comes from [kind].
+     * [occurredAtEpochMs] is the date the user chose (any date); [nowEpochMs] is when it was recorded.
+     * Transfers use [recordTransfer] instead.
      */
     suspend fun recordEntry(
         accountId: String,
@@ -284,13 +318,12 @@ class LedgerRepository(private val database: LedgerDatabase) {
         categoryId: String?,
         note: String,
         nowEpochMs: Long,
+        occurredAtEpochMs: Long = nowEpochMs,
     ) {
         require(amountMinor > 0L) { "Amount must be above zero." }
         require(note.trim().length <= MAX_NOTE_LENGTH) { "Note is too long." }
-        val signedAmount = when (kind) {
-            EntryKind.INCOME -> amountMinor
-            EntryKind.EXPENSE -> -amountMinor
-        }
+        require(!kind.isTransfer) { "Use a transfer to move money between accounts." }
+        val signedAmount = if (kind.isInflow) amountMinor else -amountMinor
         database.withTransaction {
             val accountCurrency = checkNotNull(dao.accountCurrency(accountId)) { "Account does not exist." }
             require(currencyCode.trim().uppercase() == accountCurrency) {
@@ -311,7 +344,7 @@ class LedgerRepository(private val database: LedgerDatabase) {
                 currencyCode = currencyCode.uppercase(),
                 categoryId = categoryId,
                 note = note.trim(),
-                occurredAtEpochMs = nowEpochMs,
+                occurredAtEpochMs = occurredAtEpochMs,
                 createdAtEpochMs = nowEpochMs,
             )
             dao.insertEntry(entry)
@@ -324,6 +357,50 @@ class LedgerRepository(private val database: LedgerDatabase) {
                     createdAtEpochMs = nowEpochMs,
                 ),
             )
+        }
+    }
+
+    /**
+     * Moves money between two accounts as one operation: a TRANSFER_OUT of [sentMinor] from
+     * [fromAccountId] and a TRANSFER_IN of [receivedMinor] to [toAccountId], both balance changes and
+     * the audit event, all in one transaction. Same currency: sent and received must be equal.
+     * Different currencies: both amounts are stored exactly as entered (what actually left and arrived).
+     * Transfers have no category and never count as income or expenses. Returns the transfer id.
+     */
+    suspend fun recordTransfer(
+        fromAccountId: String,
+        toAccountId: String,
+        sentMinor: Long,
+        receivedMinor: Long,
+        note: String,
+        nowEpochMs: Long,
+        occurredAtEpochMs: Long = nowEpochMs,
+    ): String {
+        require(fromAccountId != toAccountId) { "Pick two different accounts." }
+        require(sentMinor > 0L && receivedMinor > 0L) { "Amounts must be above zero." }
+        require(note.trim().length <= MAX_NOTE_LENGTH) { "Note is too long." }
+        return database.withTransaction {
+            val fromCurrency = checkNotNull(dao.accountCurrency(fromAccountId)) { "Account does not exist." }
+            val toCurrency = checkNotNull(dao.accountCurrency(toAccountId)) { "Account does not exist." }
+            if (fromCurrency == toCurrency) {
+                require(sentMinor == receivedMinor) { "Both accounts use $fromCurrency, so the amounts must match." }
+            }
+            val group = UUID.randomUUID().toString()
+            val out = LedgerEntryEntity(
+                id = UUID.randomUUID().toString(), accountId = fromAccountId, kind = EntryKind.TRANSFER_OUT,
+                amountMinor = -sentMinor, currencyCode = fromCurrency, categoryId = null, note = note.trim(),
+                occurredAtEpochMs = occurredAtEpochMs, createdAtEpochMs = nowEpochMs, transferGroupId = group,
+            )
+            val into = out.copy(
+                id = UUID.randomUUID().toString(), accountId = toAccountId, kind = EntryKind.TRANSFER_IN,
+                amountMinor = receivedMinor, currencyCode = toCurrency,
+            )
+            check(dao.applyBalanceDelta(fromAccountId, -sentMinor, nowEpochMs) == 1) { "Account does not exist." }
+            check(dao.applyBalanceDelta(toAccountId, receivedMinor, nowEpochMs) == 1) { "Account does not exist." }
+            dao.insertEntry(out)
+            dao.insertEntry(into)
+            dao.insertAuditEvent(AuditEventEntity(UUID.randomUUID().toString(), group, "transfer_recorded", 1, nowEpochMs))
+            group
         }
     }
 }
@@ -417,3 +494,17 @@ fun searchPattern(search: String): String {
     }
     return "%$escaped%"
 }
+
+/**
+ * What the record dialog starts with when copying an entry. [kind] is EXPENSE, INCOME or TRANSFER_OUT
+ * (meaning "a transfer from [accountId] to [toAccountId]"). Amounts are positive minor units.
+ */
+data class EntryDraft(
+    val accountId: String,
+    val kind: EntryKind,
+    val amountMinor: Long,
+    val categoryId: String?,
+    val note: String,
+    val toAccountId: String? = null,
+    val receivedMinor: Long? = null,
+)

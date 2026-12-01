@@ -65,6 +65,7 @@ import androidx.compose.ui.text.input.KeyboardCapitalization
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import com.alihg.flyingcolors.data.AccountEntity
+import com.alihg.flyingcolors.data.EntryDraft
 import com.alihg.flyingcolors.data.LedgerRepository
 import com.alihg.flyingcolors.data.MAX_ACCOUNT_NAME_LENGTH
 import com.alihg.flyingcolors.data.MAX_NOTE_LENGTH
@@ -201,6 +202,16 @@ private fun FlyingColorsApp(
     val accountList by remember { repository.observeAccounts() }.collectAsState(initial = emptyList())
     var showAddAccount by remember { mutableStateOf(false) }
     var transactionAccount by remember { mutableStateOf<AccountEntity?>(null) }
+    var copyDraft by remember { mutableStateOf<EntryDraft?>(null) }
+    val appScope = rememberCoroutineScope()
+    // "Copy" from any entry: load a prefilled draft, then open the record dialog on that entry's account.
+    val startCopy: (String) -> Unit = { entryId ->
+        appScope.launch {
+            val draft = withContext(Dispatchers.IO) { repository.draftFromEntry(entryId) }
+            copyDraft = draft
+            transactionAccount = accountList.firstOrNull { it.id == draft.accountId }
+        }
+    }
     // Survive rotation/process recreation so the user stays where they were.
     var openAccountId by rememberSaveable { mutableStateOf<String?>(null) }
     var showSettings by rememberSaveable { mutableStateOf(false) }
@@ -221,7 +232,7 @@ private fun FlyingColorsApp(
     CompositionLocalProvider(LocalRateSources provides rateSources) {
         val detailId = openAccountId
         if (showTransactions) {
-            TransactionsScreen(repository = repository, onBack = { showTransactions = false })
+            TransactionsScreen(repository = repository, onBack = { showTransactions = false }, onCopy = startCopy)
         } else if (showSettings) {
             SettingsScreen(
                 repository = repository,
@@ -236,7 +247,8 @@ private fun FlyingColorsApp(
                 accountId = detailId,
                 repository = repository,
                 onBack = { openAccountId = null },
-                onRecordTransaction = { transactionAccount = it },
+                onRecordTransaction = { copyDraft = null; transactionAccount = it },
+                onCopy = startCopy,
             )
         } else Scaffold(
             topBar = {
@@ -263,7 +275,7 @@ private fun FlyingColorsApp(
                     AccountCard(
                         account,
                         onOpen = { openAccountId = account.id },
-                        onRecordTransaction = { transactionAccount = account },
+                        onRecordTransaction = { copyDraft = null; transactionAccount = account },
                     )
                 }
                 item {
@@ -294,24 +306,40 @@ private fun FlyingColorsApp(
         transactionAccount?.let { account ->
             RecordTransactionDialog(
                 account = account,
+                allAccounts = accountList,
+                draft = copyDraft,
                 categoriesFor = { kind -> repository.observeCategories(kind) },
                 onCreateCategory = { name, kind ->
                     withContext(Dispatchers.IO) { repository.createCategory(name, kind, System.currentTimeMillis()) }
                 },
-                onDismiss = { transactionAccount = null },
-                onSave = { kind, amountMinor, categoryId, note ->
+                onDismiss = { transactionAccount = null; copyDraft = null },
+                onSave = { request ->
                     withContext(Dispatchers.IO) {
-                        repository.recordEntry(
-                            accountId = account.id,
-                            kind = kind,
-                            amountMinor = amountMinor,
-                            currencyCode = account.currencyCode,
-                            categoryId = categoryId,
-                            note = note,
-                            nowEpochMs = System.currentTimeMillis(),
-                        )
+                        val now = System.currentTimeMillis()
+                        when (request) {
+                            is RecordRequest.Entry -> repository.recordEntry(
+                                accountId = account.id,
+                                kind = request.kind,
+                                amountMinor = request.amountMinor,
+                                currencyCode = account.currencyCode,
+                                categoryId = request.categoryId,
+                                note = request.note,
+                                nowEpochMs = now,
+                                occurredAtEpochMs = request.occurredAtEpochMs,
+                            )
+                            is RecordRequest.Transfer -> repository.recordTransfer(
+                                fromAccountId = account.id,
+                                toAccountId = request.toAccountId,
+                                sentMinor = request.sentMinor,
+                                receivedMinor = request.receivedMinor,
+                                note = request.note,
+                                nowEpochMs = now,
+                                occurredAtEpochMs = request.occurredAtEpochMs,
+                            )
+                        }
                     }
                     transactionAccount = null
+                    copyDraft = null
                 },
             )
         }
@@ -407,150 +435,9 @@ private fun AccountCard(account: AccountEntity, onOpen: () -> Unit, onRecordTran
 }
 
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
-@Composable
-private fun RecordTransactionDialog(
-    account: AccountEntity,
-    categoriesFor: (EntryKind) -> Flow<List<CategoryEntity>>,
-    onCreateCategory: suspend (name: String, kind: EntryKind) -> CategoryEntity,
-    onDismiss: () -> Unit,
-    onSave: suspend (kind: EntryKind, amountMinor: Long, categoryId: String?, note: String) -> Unit,
-) {
-    var amount by remember { mutableStateOf("") }
-    var note by remember { mutableStateOf("") }
-    var kind by remember { mutableStateOf(EntryKind.EXPENSE) }
-    var categoryId by remember { mutableStateOf<String?>(null) }
-    var addingCategory by remember { mutableStateOf(false) }
-    var newCategoryName by remember { mutableStateOf("") }
-    var saving by remember { mutableStateOf(false) }
-    var saveError by remember { mutableStateOf<String?>(null) }
-    val scope = rememberCoroutineScope()
-
-    val categories by remember(kind) { categoriesFor(kind) }.collectAsState(initial = emptyList())
-    val parsed = parseAmount(amount, account.currencyCode)
-    val parsedMinor = parsed.minor
-    val canSave = !saving && parsedMinor != null
-
-    val trimmedNewName = newCategoryName.trim()
-    val newNameError = when {
-        trimmedNewName.isNotEmpty() && categories.any { it.name.equals(trimmedNewName, ignoreCase = true) } ->
-            "That category already exists."
-        else -> null
-    }
-
-    AlertDialog(
-        onDismissRequest = { if (!saving) onDismiss() },
-        title = { Text("Record transaction") },
-        text = {
-            Column(
-                modifier = Modifier.verticalScroll(rememberScrollState()),
-                verticalArrangement = Arrangement.spacedBy(12.dp),
-            ) {
-                Text(account.name + " · " + account.currencyCode)
-                SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth().testTag("transaction_kind")) {
-                    EntryKind.entries.forEachIndexed { index, option ->
-                        SegmentedButton(
-                            selected = kind == option,
-                            onClick = {
-                                if (kind != option) {
-                                    kind = option
-                                    categoryId = null // categories belong to one kind
-                                    addingCategory = false
-                                }
-                            },
-                            shape = SegmentedButtonDefaults.itemShape(index, EntryKind.entries.size),
-                        ) { Text(option.label()) }
-                    }
-                }
-                OutlinedTextField(
-                    value = amount,
-                    onValueChange = { amount = it; saveError = null },
-                    label = { Text("Amount") },
-                    placeholder = { Text("0.00") },
-                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
-                    singleLine = true,
-                    isError = parsed.error != null,
-                    supportingText = { parsed.error?.let { Text(it) } },
-                    modifier = Modifier.fillMaxWidth().testTag("transaction_amount"),
-                )
-                Text("Category (optional)", style = MaterialTheme.typography.labelLarge)
-                FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    categories.forEach { category ->
-                        FilterChip(
-                            selected = categoryId == category.id,
-                            onClick = { categoryId = if (categoryId == category.id) null else category.id },
-                            label = { Text(category.name) },
-                        )
-                    }
-                    FilterChip(
-                        selected = addingCategory,
-                        onClick = { addingCategory = !addingCategory; newCategoryName = "" },
-                        label = { Text("+ New") },
-                        modifier = Modifier.testTag("new_category"),
-                    )
-                }
-                if (addingCategory) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        OutlinedTextField(
-                            value = newCategoryName,
-                            onValueChange = { newCategoryName = it.take(MAX_CATEGORY_NAME_LENGTH) },
-                            label = { Text("New ${kind.label().lowercase()} category") },
-                            singleLine = true,
-                            isError = newNameError != null,
-                            supportingText = newNameError?.let { { Text(it) } },
-                            keyboardOptions = KeyboardOptions(capitalization = KeyboardCapitalization.Sentences),
-                            modifier = Modifier.weight(1f).testTag("new_category_name"),
-                        )
-                        TextButton(
-                            enabled = trimmedNewName.isNotEmpty() && newNameError == null && !saving,
-                            onClick = {
-                                scope.launch {
-                                    try {
-                                        val created = onCreateCategory(trimmedNewName, kind)
-                                        categoryId = created.id
-                                        addingCategory = false
-                                        newCategoryName = ""
-                                    } catch (e: Exception) {
-                                        saveError = "Couldn't add the category."
-                                    }
-                                }
-                            },
-                        ) { Text("Add") }
-                    }
-                }
-                OutlinedTextField(
-                    value = note,
-                    onValueChange = { note = it.take(MAX_NOTE_LENGTH); saveError = null },
-                    label = { Text("Note") },
-                    placeholder = { Text("Optional") },
-                    modifier = Modifier.fillMaxWidth().testTag("transaction_note"),
-                )
-                saveError?.let { Text(it, color = MaterialTheme.colorScheme.error) }
-            }
-        },
-        confirmButton = {
-            TextButton(
-                enabled = canSave,
-                onClick = {
-                    saving = true
-                    scope.launch {
-                        try {
-                            onSave(kind, checkNotNull(parsedMinor), categoryId, note)
-                        } catch (e: Exception) {
-                            saveError = e.message ?: "Couldn't save the transaction."
-                            saving = false
-                        }
-                    }
-                },
-                modifier = Modifier.testTag("transaction_save"),
-            ) { Text("Save") }
-        },
-        dismissButton = {
-            TextButton(enabled = !saving, onClick = onDismiss) { Text("Cancel") }
-        },
-    )
-}
-
 fun EntryKind.label(): String = when (this) {
     EntryKind.INCOME -> "Income"
     EntryKind.EXPENSE -> "Expense"
+    EntryKind.TRANSFER_OUT -> "Transfer out"
+    EntryKind.TRANSFER_IN -> "Transfer in"
 }

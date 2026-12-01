@@ -27,7 +27,12 @@ data class AccountEntity(
  * INCOME > 0, EXPENSE < 0. Future kinds (transfers, reversals) get their own values rather than
  * being inferred from the sign.
  */
-enum class EntryKind { EXPENSE, INCOME } // declaration order = UI order; stored by name, so reordering is safe
+enum class EntryKind { EXPENSE, INCOME, TRANSFER_OUT, TRANSFER_IN } // stored by name; order = UI order
+
+/** True for kinds whose amount is positive (money coming into the account). */
+val EntryKind.isInflow: Boolean get() = this == EntryKind.INCOME || this == EntryKind.TRANSFER_IN
+
+val EntryKind.isTransfer: Boolean get() = this == EntryKind.TRANSFER_OUT || this == EntryKind.TRANSFER_IN
 
 /** A user-visible grouping for entries. Each category belongs to exactly one [kind]. */
 @Entity(
@@ -71,6 +76,7 @@ data class CategoryEntity(
         Index("categoryId"),
         // Unique: an entry can be reversed at most once (enforced by the database, not just the UI).
         Index(value = ["reversesEntryId"], unique = true),
+        Index("transferGroupId"),
     ],
 )
 data class LedgerEntryEntity(
@@ -90,6 +96,11 @@ data class LedgerEntryEntity(
      * category as its original and the opposite amount, so the pair nets to zero everywhere.
      */
     val reversesEntryId: String? = null,
+    /**
+     * Set on both sides of a transfer (one TRANSFER_OUT, one TRANSFER_IN) to the same id, so they're
+     * always shown, validated and reversed together. A reversed transfer's two reversals share a new id.
+     */
+    val transferGroupId: String? = null,
 )
 
 /** Query result (not a table): an entry plus what the history list needs to describe it. */
@@ -100,6 +111,8 @@ data class EntryWithCategory(
     val reversedByEntryId: String?,
     /** For a reversal: the note of the entry it cancels. */
     val originalNote: String?,
+    /** For a transfer side: the other account's name. */
+    val transferAccountName: String? = null,
 ) {
     val isReversal: Boolean get() = entry.reversesEntryId != null
     val isReversed: Boolean get() = reversedByEntryId != null
@@ -141,8 +154,9 @@ data class TransactionRow(
     val categoryName: String?,
     val reversedByEntryId: String?,
     val originalNote: String?,
+    val transferAccountName: String? = null,
 ) {
-    fun asEntryWithCategory() = EntryWithCategory(entry, categoryName, reversedByEntryId, originalNote)
+    fun asEntryWithCategory() = EntryWithCategory(entry, categoryName, reversedByEntryId, originalNote, transferAccountName)
 }
 
 /** Income/expense totals for one currency within a filtered set of entries (reversals net out by kind). */

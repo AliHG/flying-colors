@@ -57,7 +57,7 @@ fun LedgerSnapshot.validate() {
         if (entry.amountMinor == 0L) fail("an entry has a zero amount.")
         val reversesId = entry.reversesEntryId
         if (reversesId == null) {
-            val signOk = (entry.kind == EntryKind.INCOME) == (entry.amountMinor > 0)
+            val signOk = entry.kind.isInflow == (entry.amountMinor > 0)
             if (!signOk) fail("an entry's amount doesn't match its type.")
         } else {
             val original = entriesById[reversesId] ?: fail("a reversal points to a missing entry.")
@@ -70,6 +70,15 @@ fun LedgerSnapshot.validate() {
             if (!reversed.add(reversesId)) fail("an entry is reversed twice.")
         }
     }
+
+    // Transfers: each id links exactly two entries, one out and one in, in different accounts, uncategorized.
+    for ((_, sides) in entries.filter { it.transferGroupId != null }.groupBy { it.transferGroupId }) {
+        if (sides.size != 2) fail("a transfer is missing one of its sides.")
+        if (sides.map { it.kind }.toSet() != setOf(EntryKind.TRANSFER_OUT, EntryKind.TRANSFER_IN)) fail("a transfer's sides don't match.")
+        if (sides[0].accountId == sides[1].accountId) fail("a transfer moves money within one account.")
+        if (sides.any { it.categoryId != null }) fail("a transfer has a category.")
+    }
+    if (entries.any { it.kind.isTransfer && it.transferGroupId == null }) fail("a transfer entry isn't linked to its other side.")
 
     val ratePairs = mutableSetOf<Set<String>>()
     for (rate in manualRates) {
@@ -111,6 +120,7 @@ object LedgerSnapshotJson {
                     .put("categoryId", e.categoryId ?: JSONObject.NULL).put("note", e.note)
                     .put("occurredAtEpochMs", e.occurredAtEpochMs).put("createdAtEpochMs", e.createdAtEpochMs)
                     .put("reversesEntryId", e.reversesEntryId ?: JSONObject.NULL)
+                    .put("transferGroupId", e.transferGroupId ?: JSONObject.NULL)
             }))
             .put("auditEvents", JSONArray(snapshot.auditEvents.map { a ->
                 JSONObject().put("id", a.id).put("aggregateId", a.aggregateId).put("eventType", a.eventType)
@@ -153,6 +163,7 @@ object LedgerSnapshotJson {
                     currencyCode = o.getString("currencyCode"), categoryId = o.nullableString("categoryId"),
                     note = o.getString("note"), occurredAtEpochMs = o.getLong("occurredAtEpochMs"),
                     createdAtEpochMs = o.getLong("createdAtEpochMs"), reversesEntryId = o.nullableString("reversesEntryId"),
+                    transferGroupId = if (o.has("transferGroupId")) o.nullableString("transferGroupId") else null, // v6+
                 )
             },
             auditEvents = root.getJSONArray("auditEvents").objects().map { o ->
