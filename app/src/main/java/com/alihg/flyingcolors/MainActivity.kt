@@ -54,6 +54,11 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
+import androidx.activity.compose.BackHandler
+import androidx.compose.material3.DrawerValue
+import androidx.compose.material3.rememberDrawerState
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -213,11 +218,20 @@ private fun FlyingColorsApp(
             transactionAccount = accountList.firstOrNull { it.id == draft.accountId }
         }
     }
-    // Survive rotation/process recreation so the user stays where they were.
+    // One saved value says which page is showing, so it survives rotation and can't contradict itself.
+    var screen by rememberSaveable { mutableStateOf(Screen.HOME) }
     var openAccountId by rememberSaveable { mutableStateOf<String?>(null) }
-    var showSettings by rememberSaveable { mutableStateOf(false) }
-    var showTransactions by rememberSaveable { mutableStateOf(false) }
-    var showChangeLog by rememberSaveable { mutableStateOf(false) }
+    var detailFrom by rememberSaveable { mutableStateOf(Screen.HOME) }
+    var changeLogFrom by rememberSaveable { mutableStateOf(Screen.HOME) }
+    val drawer = rememberDrawerState(DrawerValue.Closed)
+    val context = LocalContext.current
+    val settings = remember { context.getSharedPreferences("app_settings", android.content.Context.MODE_PRIVATE) }
+    // The + button starts from the account last saved to.
+    val newTransaction: () -> Unit = {
+        val last = settings.getString("last_account", null)
+        copyDraft = null
+        transactionAccount = accountList.firstOrNull { it.id == last } ?: accountList.firstOrNull()
+    }
     // "Edit" from any entry: the same form, filled in, saving over that entry.
     val startEdit: (String) -> Unit = { entryId ->
         appScope.launch {
@@ -242,69 +256,64 @@ private fun FlyingColorsApp(
     }
 
     CompositionLocalProvider(LocalRateSources provides rateSources) {
-        val detailId = openAccountId
-        if (showChangeLog) {
-            ChangeLogScreen(repository = repository, onBack = { showChangeLog = false })
-        } else if (showTransactions) {
-            TransactionsScreen(
-                repository = repository,
-                onBack = { showTransactions = false },
-                onCopy = startCopy,
-                onEdit = startEdit,
-                onOpenChangeLog = { showChangeLog = true },
-            )
-        } else if (showSettings) {
-            SettingsScreen(
-                repository = repository,
-                lockEnabled = lockEnabled,
-                lockAvailable = lockAvailable,
-                lockMessage = lockMessage,
-                onToggleLock = onToggleLock,
-                onBack = { showSettings = false },
-            )
-        } else if (detailId != null) {
-            AccountDetailScreen(
-                accountId = detailId,
-                repository = repository,
-                onBack = { openAccountId = null },
-                onRecordTransaction = { copyDraft = null; transactionAccount = it },
-                onCopy = startCopy,
-                onEdit = startEdit,
-            )
-        } else Scaffold(
-            topBar = {
-                TopAppBar(
-                    title = { Text("Flying Colors") },
-                    actions = {
-                        IconButton(onClick = { showTransactions = true }, modifier = Modifier.testTag("open_transactions")) {
-                            Icon(Icons.AutoMirrored.Filled.List, contentDescription = "All transactions")
-                        }
-                        IconButton(onClick = { showSettings = true }, modifier = Modifier.testTag("open_settings")) {
-                            Icon(Icons.Filled.Settings, contentDescription = "Settings")
-                        }
+        AppDrawer(
+            state = drawer,
+            current = if (screen == Screen.DETAIL) detailFrom else screen,
+            onSelect = { chosen ->
+                if (chosen == Screen.CHANGE_LOG) changeLogFrom = Screen.HOME
+                screen = chosen
+            },
+        ) {
+            val toHome = { screen = Screen.HOME }
+            val detailId = openAccountId
+            when {
+                screen == Screen.CHANGE_LOG ->
+                    ChangeLogScreen(repository = repository, onBack = { screen = changeLogFrom })
+                screen == Screen.TRANSACTIONS -> TransactionsScreen(
+                    repository = repository,
+                    onBack = toHome,
+                    onCopy = startCopy,
+                    onEdit = startEdit,
+                    onOpenChangeLog = {
+                        changeLogFrom = Screen.TRANSACTIONS
+                        screen = Screen.CHANGE_LOG
                     },
                 )
-            },
-        ) { padding ->
-            LazyColumn(
-                modifier = Modifier.fillMaxSize().padding(padding),
-                contentPadding = PaddingValues(16.dp),
-                verticalArrangement = Arrangement.spacedBy(12.dp),
-            ) {
-                item { TotalCard(accountList) }
-                items(accountList, key = { it.id }) { account ->
-                    AccountCard(
-                        account,
-                        onOpen = { openAccountId = account.id },
-                        onRecordTransaction = { copyDraft = null; transactionAccount = account },
-                    )
-                }
-                item {
-                    Button(
-                        onClick = { showAddAccount = true },
-                        modifier = Modifier.testTag("add_account"),
-                    ) {
-                        Text("Add account")
+                screen == Screen.SETTINGS -> SettingsScreen(
+                    repository = repository,
+                    lockEnabled = lockEnabled,
+                    lockAvailable = lockAvailable,
+                    lockMessage = lockMessage,
+                    onToggleLock = onToggleLock,
+                    onBack = toHome,
+                )
+                screen == Screen.DETAIL && detailId != null -> AccountDetailScreen(
+                    accountId = detailId,
+                    repository = repository,
+                    onBack = { screen = detailFrom },
+                    onRecordTransaction = { copyDraft = null; transactionAccount = it },
+                    onCopy = startCopy,
+                    onEdit = startEdit,
+                )
+                else -> {
+                    val accountsOnly = screen == Screen.ACCOUNTS
+                    if (accountsOnly) BackHandler(onBack = toHome)
+                    key(accountsOnly) {
+                        HomeScreen(
+                            repository = repository,
+                            accounts = accountList,
+                            accountsOnly = accountsOnly,
+                            onMenu = { appScope.launch { drawer.open() } },
+                            onOpenAccount = {
+                                openAccountId = it
+                                detailFrom = if (accountsOnly) Screen.ACCOUNTS else Screen.HOME
+                                screen = Screen.DETAIL
+                            },
+                            onAddAccount = { showAddAccount = true },
+                            onNewTransaction = newTransaction,
+                            onCopy = startCopy,
+                            onEdit = startEdit,
+                        )
                     }
                 }
             }
@@ -371,6 +380,7 @@ private fun FlyingColorsApp(
                             )
                         }
                     }
+                    settings.edit().putString("last_account", request.accountId).apply()
                     transactionAccount = null
                     copyDraft = null
                 },
@@ -450,21 +460,6 @@ private fun AddAccountDialog(
             TextButton(enabled = !saving, onClick = onDismiss) { Text("Cancel") }
         },
     )
-}
-
-@Composable
-private fun AccountCard(account: AccountEntity, onOpen: () -> Unit, onRecordTransaction: () -> Unit) {
-    Card(onClick = onOpen, modifier = Modifier.fillMaxWidth().testTag("account_card_${account.id}")) {
-        Column(modifier = Modifier.padding(16.dp)) {
-            Text(account.name, style = MaterialTheme.typography.titleMedium)
-            Text(formatMoney(account.balanceMinor, account.currencyCode))
-            if (account.showInDefaultCurrency) MainEquivalent(account.balanceMinor, account.currencyCode)
-            Button(
-                onClick = onRecordTransaction,
-                modifier = Modifier.padding(top = 12.dp).testTag("record_transaction_${account.id}"),
-            ) { Text("Record transaction") }
-        }
-    }
 }
 
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
