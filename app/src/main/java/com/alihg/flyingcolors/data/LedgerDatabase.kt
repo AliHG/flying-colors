@@ -14,6 +14,7 @@ import androidx.room.RoomDatabase
  * :pattern '' = no search, else a LIKE pattern (with % _ ! escaped by '!') matched against the note,
  * category, account, and (for reversals) the original entry's note. LIKE is case-insensitive for ASCII.
  */
+// Across all accounts (accountId null) a transfer is one line: the sending side stands for both.
 private const val TRANSACTION_FILTER = """
     FROM ledger_entries AS e
     JOIN accounts AS a ON a.id = e.accountId
@@ -37,7 +38,6 @@ private const val TRANSACTION_FILTER = """
 """
 
 /** Current schema version. Backups record it so a restore can check compatibility. */
-// Across all accounts a transfer is one line: the sending side stands for both.
 const val LEDGER_SCHEMA_VERSION = 7
 
 @Database(
