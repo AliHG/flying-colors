@@ -101,34 +101,26 @@ class ExchangeRatesTest {
         assertEquals(73962L + 60004L + 500L, total.amountMinor)
     }
 
-    // --- Chaining two manual rates through a shared currency ---
+    // --- Your rates for other pairs are never combined (owner's rule) ---
 
     private val usdSar = ManualRate("USD", "SAR", BigDecimal("3.8"))
     private val eurSar = ManualRate("EUR", "SAR", BigDecimal("4.1"))
 
-    @Test fun chainsManualRatesThroughSharedCurrency() {
-        // $10.00 * 3.8 / 4.1 = 9.268... -> €9.27 (rounded once, at the end)
+    @Test fun twoManualRatesAreNeverCombined() {
+        // $10.00 * 0.913638 = 9.13638 -> EUR 9.14, the downloaded rate, not 3.8 / 4.1
         val c = ExchangeRates.convert(1000, "USD", "EUR", RateSources(listOf(usdSar, eurSar), table))!!
-        assertEquals(927L, c.amountMinor)
-        assertEquals(RateOrigin.MANUAL, c.origin)
-        // €10.00 * 4.1 / 3.8 = 10.789... -> $10.79
-        assertEquals(1079L, ExchangeRates.convert(1000, "EUR", "USD", RateSources(listOf(usdSar, eurSar), table))!!.amountMinor)
-    }
-
-    @Test fun directManualRateBeatsChain() {
-        val direct = ManualRate("USD", "EUR", BigDecimal("0.95"))
-        val c = ExchangeRates.convert(1000, "USD", "EUR", RateSources(listOf(usdSar, eurSar, direct), table))!!
-        assertEquals(950L, c.amountMinor)
-    }
-
-    @Test fun chainWorksWithReversedDirectionsAndOffline() {
-        val sarUsd = ManualRate("SAR", "USD", BigDecimal("0.25")) // 1 SAR = 0.25 USD -> 1 USD = 4 SAR
-        val c = ExchangeRates.convert(1000, "USD", "EUR", RateSources(listOf(sarUsd, eurSar), table = null))!!
-        assertEquals(976L, c.amountMinor) // 10 * 4 / 4.1 = 9.756... -> 9.76
-    }
-
-    @Test fun withoutAChainDownloadedRatesAreUsed() {
-        val c = ExchangeRates.convert(1000, "USD", "EUR", RateSources(listOf(usdSar), table))!!
+        assertEquals(914L, c.amountMinor)
         assertEquals(RateOrigin.DOWNLOADED, c.origin)
+    }
+
+    @Test fun withoutThePairOrADownloadedRateThereIsNoRate() {
+        assertNull(ExchangeRates.convert(1000, "USD", "EUR", RateSources(listOf(usdSar, eurSar), table = null)))
+    }
+
+    @Test fun aManualRateForThePairWinsInEitherDirection() {
+        val direct = ManualRate("EUR", "USD", BigDecimal("1.25")) // 1 USD = 0.8 EUR
+        val c = ExchangeRates.convert(1000, "USD", "EUR", RateSources(listOf(usdSar, eurSar, direct), table))!!
+        assertEquals(800L, c.amountMinor)
+        assertEquals(RateOrigin.MANUAL, c.origin)
     }
 }

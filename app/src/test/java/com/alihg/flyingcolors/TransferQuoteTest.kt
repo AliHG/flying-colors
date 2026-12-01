@@ -31,15 +31,16 @@ class TransferQuoteTest {
     ) = transferQuote(sent, from, to, sources, basis, flip)
 
     @Test
-    fun rateForPrefersYourRateInEitherDirectionThenChainThenOnline() {
+    fun rateForPrefersYourRateInEitherDirectionThenOnline() {
         val direct = ExchangeRates.rateFor("USD", "SAR", both)!!
         assertEquals("3.8", formatRate(direct.value))
         assertEquals(RateOrigin.MANUAL, direct.origin)
         assertEquals("0.26315789", formatRate(ExchangeRates.rateFor("SAR", "USD", both)!!.value))
 
-        val chained = ExchangeRates.rateFor("USD", "EUR", both)!!
-        assertEquals("0.92682927", formatRate(chained.value))
-        assertEquals(RateOrigin.MANUAL, chained.origin)
+        // Both currencies have a rate against SAR, but that is never combined into a USD/EUR rate.
+        val other = ExchangeRates.rateFor("USD", "EUR", both)!!
+        assertEquals("0.9", formatRate(other.value))
+        assertEquals(RateOrigin.DOWNLOADED, other.origin)
 
         val online = ExchangeRates.rateFor("USD", "EGP", both)!!
         assertEquals("54.69", formatRate(online.value))
@@ -50,9 +51,9 @@ class TransferQuoteTest {
 
     @Test
     fun defaultRateFillsTheReceivedAmount() {
-        val q = quote(1000, "USD", "EUR", TransferBasis.DefaultRate)
-        assertEquals("9.27", q.receivedText)
-        assertEquals(927L, q.receivedMinor)
+        val q = quote(1000, "USD", "SAR", TransferBasis.DefaultRate)
+        assertEquals("38.00", q.receivedText)
+        assertEquals(3800L, q.receivedMinor)
         assertEquals(QuoteSource.YOUR_RATE, q.source)
 
         val online = quote(10_000, "USD", "EGP", TransferBasis.DefaultRate)
@@ -137,7 +138,7 @@ class TransferQuoteTest {
         assertEquals(true, q.rateInverted)
         assertEquals("54.69", q.rateText) // 1 USD = 54.69 EGP
         assertEquals(false, quote(null, "USD", "EGP", TransferBasis.DefaultRate).rateInverted)
-        assertEquals("1.07894737", quote(1000, "USD", "EUR", TransferBasis.DefaultRate).rateText)
+        assertEquals("1.11111111", quote(1000, "USD", "EUR", TransferBasis.DefaultRate).rateText)
     }
 
     @Test
@@ -155,7 +156,7 @@ class TransferQuoteTest {
                 quote(1000, "USD", "EUR", basis, flip = true).receivedMinor,
             )
         }
-        assertEquals("0.92682927", quote(1000, "USD", "EUR", TransferBasis.DefaultRate, flip = false).rateText)
+        assertEquals("0.9", quote(1000, "USD", "EUR", TransferBasis.DefaultRate, flip = false).rateText)
     }
 
     @Test

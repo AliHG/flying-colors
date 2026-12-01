@@ -48,21 +48,14 @@ object ExchangeRates {
     /**
      * The rate used between [from] and [to]: 1 [from] = value [to]. Order of preference:
      * 1. your manual rate for exactly this pair, in either direction (1 from = r to, or 1 to = r from);
-     * 2. two of your manual rates chained through a currency they share, e.g. USD->SAR and EUR->SAR give
-     *    USD->EUR = 3.8 / 4.1 (if several currencies could link them, the alphabetically first is used);
-     * 3. the downloaded table, cross-rated through its base currency.
+     * 2. otherwise the downloaded table, cross-rated through its base currency. Your rates for other pairs are
+     *    never combined to make this one.
      * Null if no rate exists.
      */
     fun rateFor(from: String, to: String, sources: RateSources): Rate? {
         if (from == to) return Rate(BigDecimal.ONE, BigDecimal.ONE, RateOrigin.SAME_CURRENCY)
 
         manualFactor(from, to, sources.manual)?.let { return Rate(it, BigDecimal.ONE, RateOrigin.MANUAL) }
-        val pivots = sources.manual.flatMap { listOf(it.base, it.quote) }.toSortedSet() - setOf(from, to)
-        for (pivot in pivots) {
-            val first = manualFactor(from, pivot, sources.manual) ?: continue
-            val second = manualFactor(pivot, to, sources.manual) ?: continue
-            return Rate(first.multiply(second), BigDecimal.ONE, RateOrigin.MANUAL)
-        }
 
         val table = sources.table ?: return null
         val fromRate = rateOf(from, table) ?: return null
