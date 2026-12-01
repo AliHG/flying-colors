@@ -37,6 +37,9 @@ import androidx.compose.material3.rememberDateRangePickerState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
+import androidx.compose.material3.SnackbarHost
+import androidx.compose.material3.SnackbarHostState
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -44,6 +47,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.dp
+import com.alihg.flyingcolors.data.isTransfer
 import com.alihg.flyingcolors.data.CategoryEntity
 import com.alihg.flyingcolors.data.CategoryFilter
 import com.alihg.flyingcolors.data.CurrencyTotals
@@ -102,8 +106,16 @@ fun periodRange(
  */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun TransactionsScreen(repository: LedgerRepository, onBack: () -> Unit, onCopy: (entryId: String) -> Unit = {}) {
+fun TransactionsScreen(
+    repository: LedgerRepository,
+    onBack: () -> Unit,
+    onCopy: (entryId: String) -> Unit = {},
+    onEdit: (entryId: String) -> Unit = {},
+    onOpenChangeLog: () -> Unit = {},
+) {
     BackHandler(onBack = onBack)
+    val snackbar = remember { SnackbarHostState() }
+    val delete = rememberDeleteWithUndo(repository, snackbar)
     val zone = ZoneId.systemDefault()
 
     var search by rememberSaveable { mutableStateOf("") }
@@ -136,12 +148,18 @@ fun TransactionsScreen(repository: LedgerRepository, onBack: () -> Unit, onCopy:
     val allCategories = expenseCategories + incomeCategories
 
     Scaffold(
+        snackbarHost = { SnackbarHost(snackbar) },
         topBar = {
             TopAppBar(
                 title = { Text("All transactions") },
                 navigationIcon = {
                     IconButton(onClick = onBack, modifier = Modifier.testTag("transactions_back")) {
                         Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back")
+                    }
+                },
+                actions = {
+                    TextButton(onClick = onOpenChangeLog, modifier = Modifier.testTag("open_changelog")) {
+                        Text("Change log")
                     }
                 },
             )
@@ -206,11 +224,12 @@ fun TransactionsScreen(repository: LedgerRepository, onBack: () -> Unit, onCopy:
                         },
                     )
                     ChipMenu(
-                        label = kindName?.let { EntryKind.valueOf(it).label() } ?: "Income & expenses",
+                        label = kindName?.let { kindFilterLabel(EntryKind.valueOf(it)) } ?: "All types",
                         active = kindName != null,
                         tag = "filter_kind",
-                        options = listOf("Income & expenses" to { kindName = null }) +
-                            EntryKind.entries.map { k -> k.label() to { kindName = k.name } },
+                        options = listOf("All types" to { kindName = null }) +
+                            listOf(EntryKind.EXPENSE, EntryKind.INCOME, EntryKind.TRANSFER_OUT)
+                                .map { k -> kindFilterLabel(k) to { kindName = k.name } },
                     )
                 }
             }
@@ -231,11 +250,24 @@ fun TransactionsScreen(repository: LedgerRepository, onBack: () -> Unit, onCopy:
                         Card(modifier = Modifier.fillMaxWidth()) {
                             list.forEachIndexed { index, row ->
                                 if (index > 0) HorizontalDivider()
-                                EntryRow(
-                                    row.asEntryWithCategory(),
-                                    onClick = { selectedEntryId = row.entry.id },
-                                    extraSubtitle = row.accountName,
-                                )
+                                key(row.entry.id) {
+                                    val item = row.asEntryWithCategory()
+                                    SwipeableEntry(
+                                        item,
+                                        onCopy = { onCopy(row.entry.id) },
+                                        onDelete = { delete(item) },
+                                        onEdit = { onEdit(row.entry.id) },
+                                    ) {
+                                        EntryRow(
+                                            item,
+                                            onClick = { selectedEntryId = row.entry.id },
+                                            accountName = row.accountName,
+                                            extraSubtitle = row.accountName,
+                                            // Filtered to one account, a transfer reads as money in or out of it.
+                                            signedTransfer = accountId != null,
+                                        )
+                                    }
+                                }
                             }
                         }
                     }
@@ -259,9 +291,8 @@ fun TransactionsScreen(repository: LedgerRepository, onBack: () -> Unit, onCopy:
             accountName = selected.accountName,
             onCopy = { selectedEntryId = null; onCopy(selected.entry.id) },
             onDismiss = { selectedEntryId = null },
-            onReverse = {
-                withContext(Dispatchers.IO) { repository.reverseEntry(selected.entry.id, System.currentTimeMillis()) }
-            },
+            onEdit = { selectedEntryId = null; onEdit(selected.entry.id) },
+            onDelete = { selectedEntryId = null; delete(selected.asEntryWithCategory()) },
         )
     }
 
@@ -293,6 +324,8 @@ fun TransactionsScreen(repository: LedgerRepository, onBack: () -> Unit, onCopy:
         }
     }
 }
+
+private fun kindFilterLabel(kind: EntryKind): String = if (kind.isTransfer) "Transfers" else kind.label()
 
 /** A filter chip that opens a menu of choices. */
 @Composable

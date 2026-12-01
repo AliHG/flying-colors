@@ -181,8 +181,16 @@ fun NewTransactionScreen(
     var note by remember { mutableStateOf(draft?.note ?: "") }
     var categoryId by remember { mutableStateOf(draft?.categoryId) }
     var categorySearch by remember { mutableStateOf("") }
-    var date by remember { mutableStateOf(LocalDate.now(zone)) }
-    var time by remember { mutableStateOf(LocalTime.now(zone).truncatedTo(ChronoUnit.MINUTES)) }
+    // Editing keeps the entry's own date and time unless they're changed. Its account and type are fixed.
+    val isEdit = draft?.editingEntryId != null
+    val original = remember {
+        draft?.occurredAtEpochMs?.let { Instant.ofEpochMilli(it).atZone(zone).toLocalDateTime() }
+    }
+    var date by remember { mutableStateOf(original?.toLocalDate() ?: LocalDate.now(zone)) }
+    var time by remember {
+        mutableStateOf((original?.toLocalTime() ?: LocalTime.now(zone)).truncatedTo(ChronoUnit.MINUTES))
+    }
+    var datePicked by remember { mutableStateOf(false) }
     var timePicked by remember { mutableStateOf(false) }
     var pickingDate by remember { mutableStateOf(false) }
     var pickingTime by remember { mutableStateOf(false) }
@@ -261,7 +269,10 @@ fun NewTransactionScreen(
         if (!isComplete(form)) return
         val sent = checkNotNull(parseAmount(form.amount, account.currencyCode).minor)
         // Unless a time was picked, use the time of saving (with seconds), so entries keep the order they were made in.
-        val occurredAt = date.atTime(if (timePicked) time else LocalTime.now(zone)).atZone(zone).toInstant().toEpochMilli()
+        val keptDate = draft?.occurredAtEpochMs?.takeIf { !datePicked && !timePicked }
+        val occurredAt = keptDate
+            ?: date.atTime(if (timePicked) time else original?.toLocalTime() ?: LocalTime.now(zone))
+                .atZone(zone).toInstant().toEpochMilli()
         val request = if (mode == Mode.TRANSFER) {
             RecordRequest.Transfer(
                 toAccountId = checkNotNull(toAccount).id,
@@ -311,7 +322,15 @@ fun NewTransactionScreen(
             topBar = {
                 TopAppBar(
                     windowInsets = WindowInsets(0, 0, 0, 0),
-                    title = { Text(if (draft != null) "Copy transaction" else "New transaction") },
+                    title = {
+                        Text(
+                            when {
+                                isEdit -> "Edit transaction"
+                                draft != null -> "Copy transaction"
+                                else -> "New transaction"
+                            },
+                        )
+                    },
                     navigationIcon = {
                         IconButton(enabled = !saving, onClick = onDismiss, modifier = Modifier.testTag("transaction_close")) {
                             Icon(Icons.Filled.Close, contentDescription = "Close")
@@ -456,7 +475,11 @@ fun NewTransactionScreen(
                                 Mode.entries.forEach { option ->
                                     Tab(
                                         selected = mode == option,
-                                        enabled = option != Mode.TRANSFER || others.isNotEmpty(),
+                                        enabled = if (isEdit) {
+                                            option == mode
+                                        } else {
+                                            option != Mode.TRANSFER || others.isNotEmpty()
+                                        },
                                         onClick = {
                                             if (mode != option && commitEditing() != null) {
                                                 mode = option
@@ -603,7 +626,13 @@ fun NewTransactionScreen(
             confirmButton = {
                 TextButton(onClick = {
                     // The picker works in UTC calendar days.
-                    state.selectedDateMillis?.let { date = Instant.ofEpochMilli(it).atZone(ZoneOffset.UTC).toLocalDate() }
+                    state.selectedDateMillis?.let {
+                        val chosen = Instant.ofEpochMilli(it).atZone(ZoneOffset.UTC).toLocalDate()
+                        if (chosen != date) {
+                            date = chosen
+                            datePicked = true
+                        }
+                    }
                     pickingDate = false
                 }, modifier = Modifier.testTag("entry_date_ok")) { Text("OK") }
             },

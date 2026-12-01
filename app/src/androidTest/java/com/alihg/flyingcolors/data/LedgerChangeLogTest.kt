@@ -3,6 +3,7 @@ package com.alihg.flyingcolors.data
 import androidx.room.Room
 import androidx.test.core.app.ApplicationProvider
 import androidx.test.ext.junit.runners.AndroidJUnit4
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
 import org.junit.After
 import org.junit.Assert.assertEquals
@@ -187,5 +188,21 @@ class LedgerChangeLogTest {
         assertEquals(listOf(10_000L, 0L, 0L), balances())
         // A change recorded after a restore still gets a newer id.
         assertTrue(repo.deleteEntry(salary.id, 60L) > change)
+    }
+
+    @Test fun aTransferIsOneLineAcrossAllAccountsAndFoundByEitherAccount() = runBlocking {
+        repo.recordTransfer(cash, bank, 1_000, 900, "move", 20L)
+        suspend fun kinds(filter: TransactionFilter) = repo.observeTransactions(filter).first().map { it.entry.kind }
+
+        assertEquals(listOf(EntryKind.TRANSFER_OUT, EntryKind.INCOME), kinds(TransactionFilter()))
+        assertEquals(listOf(EntryKind.TRANSFER_OUT), kinds(TransactionFilter(search = "bank")))
+        assertEquals(listOf(EntryKind.TRANSFER_OUT), kinds(TransactionFilter(kind = EntryKind.TRANSFER_OUT)))
+        // Filtered to the receiving account, its own side is the line.
+        assertEquals(listOf(EntryKind.TRANSFER_IN), kinds(TransactionFilter(accountId = bank)))
+        assertEquals(
+            listOf(EntryKind.TRANSFER_IN),
+            kinds(TransactionFilter(accountId = bank, kind = EntryKind.TRANSFER_OUT)),
+        )
+        assertEquals(2, repo.observeTransactionTotals(TransactionFilter()).first().sumOf { it.entryCount })
     }
 }

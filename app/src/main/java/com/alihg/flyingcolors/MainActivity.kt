@@ -66,6 +66,7 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import com.alihg.flyingcolors.data.AccountEntity
 import com.alihg.flyingcolors.data.EntryDraft
+import com.alihg.flyingcolors.data.EntryEdit
 import com.alihg.flyingcolors.data.LedgerRepository
 import com.alihg.flyingcolors.data.MAX_ACCOUNT_NAME_LENGTH
 import com.alihg.flyingcolors.data.MAX_NOTE_LENGTH
@@ -216,6 +217,17 @@ private fun FlyingColorsApp(
     var openAccountId by rememberSaveable { mutableStateOf<String?>(null) }
     var showSettings by rememberSaveable { mutableStateOf(false) }
     var showTransactions by rememberSaveable { mutableStateOf(false) }
+    var showChangeLog by rememberSaveable { mutableStateOf(false) }
+    // "Edit" from any entry: the same form, filled in, saving over that entry.
+    val startEdit: (String) -> Unit = { entryId ->
+        appScope.launch {
+            val draft = runCatching { withContext(Dispatchers.IO) { repository.draftForEdit(entryId) } }.getOrNull()
+            if (draft != null) {
+                copyDraft = draft
+                transactionAccount = accountList.firstOrNull { it.id == draft.accountId }
+            }
+        }
+    }
 
     // Manual rates (user data, in the ledger DB) + downloaded rates (public cache) for every converted amount.
     val manualRates by remember { repository.observeManualRates() }.collectAsState(initial = emptyList())
@@ -231,8 +243,16 @@ private fun FlyingColorsApp(
 
     CompositionLocalProvider(LocalRateSources provides rateSources) {
         val detailId = openAccountId
-        if (showTransactions) {
-            TransactionsScreen(repository = repository, onBack = { showTransactions = false }, onCopy = startCopy)
+        if (showChangeLog) {
+            ChangeLogScreen(repository = repository, onBack = { showChangeLog = false })
+        } else if (showTransactions) {
+            TransactionsScreen(
+                repository = repository,
+                onBack = { showTransactions = false },
+                onCopy = startCopy,
+                onEdit = startEdit,
+                onOpenChangeLog = { showChangeLog = true },
+            )
         } else if (showSettings) {
             SettingsScreen(
                 repository = repository,
@@ -249,6 +269,7 @@ private fun FlyingColorsApp(
                 onBack = { openAccountId = null },
                 onRecordTransaction = { copyDraft = null; transactionAccount = it },
                 onCopy = startCopy,
+                onEdit = startEdit,
             )
         } else Scaffold(
             topBar = {
@@ -316,7 +337,19 @@ private fun FlyingColorsApp(
                 onSave = { request ->
                     withContext(Dispatchers.IO) {
                         val now = System.currentTimeMillis()
-                        when (request) {
+                        val editingId = copyDraft?.editingEntryId
+                        if (editingId != null) {
+                            val change = when (request) {
+                                is RecordRequest.Entry -> EntryEdit(
+                                    request.amountMinor, request.categoryId, request.note, request.occurredAtEpochMs,
+                                )
+                                is RecordRequest.Transfer -> EntryEdit(
+                                    request.sentMinor, null, request.note, request.occurredAtEpochMs,
+                                    request.toAccountId, request.receivedMinor,
+                                )
+                            }
+                            repository.updateEntry(editingId, change, now)
+                        } else when (request) {
                             is RecordRequest.Entry -> repository.recordEntry(
                                 accountId = account.id,
                                 kind = request.kind,

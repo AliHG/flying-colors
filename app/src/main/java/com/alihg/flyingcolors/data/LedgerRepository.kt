@@ -67,6 +67,16 @@ class LedgerRepository(private val database: LedgerDatabase) {
         }
     }
 
+    /** The form for editing an entry: like a copy, but it keeps the entry's date. */
+    suspend fun draftForEdit(entryId: String): EntryDraft = database.withTransaction {
+        val entry = checkNotNull(dao.entry(entryId)) { "Entry does not exist." }
+        val sides = entry.transferGroupId?.let { dao.transferSides(it) } ?: listOf(entry)
+        require(sides.all { it.reversesEntryId == null && !dao.isReversed(it.id) }) {
+            "A reversed entry can't be edited. You can delete it."
+        }
+        draftFromEntry(entryId).copy(occurredAtEpochMs = entry.occurredAtEpochMs, editingEntryId = entry.id)
+    }
+
     /** Entries across all accounts matching [filter], newest first (capped at [limit]). */
     fun observeTransactions(filter: TransactionFilter, limit: Int = TRANSACTIONS_LIMIT): Flow<List<TransactionRow>> =
         dao.observeTransactions(
@@ -680,4 +690,7 @@ data class EntryDraft(
     val note: String,
     val toAccountId: String? = null,
     val receivedMinor: Long? = null,
+    /** Set only when editing: the entry's own date, and which entry to save over. */
+    val occurredAtEpochMs: Long? = null,
+    val editingEntryId: String? = null,
 )

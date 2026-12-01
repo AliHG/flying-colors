@@ -24,15 +24,20 @@ private const val TRANSACTION_FILTER = """
       AND (:categoryMode = 0
            OR (:categoryMode = 1 AND e.categoryId IS NULL)
            OR (:categoryMode = 2 AND e.categoryId = :categoryId))
-      AND (:kind IS NULL OR e.kind = :kind)
+      AND (:kind IS NULL OR e.kind = :kind OR (:kind = 'TRANSFER_OUT' AND e.kind = 'TRANSFER_IN'))
+      AND NOT (:accountId IS NULL AND e.kind = 'TRANSFER_IN')
       AND (:pattern = ''
            OR e.note LIKE :pattern ESCAPE '!'
            OR c.name LIKE :pattern ESCAPE '!'
            OR a.name LIKE :pattern ESCAPE '!'
-           OR original.note LIKE :pattern ESCAPE '!')
+           OR original.note LIKE :pattern ESCAPE '!'
+           OR EXISTS (SELECT 1 FROM ledger_entries AS p JOIN accounts AS pa ON pa.id = p.accountId
+                      WHERE p.transferGroupId = e.transferGroupId AND p.id != e.id
+                        AND pa.name LIKE :pattern ESCAPE '!'))
 """
 
 /** Current schema version. Backups record it so a restore can check compatibility. */
+// Across all accounts a transfer is one line: the sending side stands for both.
 const val LEDGER_SCHEMA_VERSION = 7
 
 @Database(

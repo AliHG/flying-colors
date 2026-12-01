@@ -37,6 +37,9 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
+import androidx.compose.material3.SnackbarHost
+import androidx.compose.material3.SnackbarHostState
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -70,8 +73,11 @@ fun AccountDetailScreen(
     onBack: () -> Unit,
     onRecordTransaction: (AccountEntity) -> Unit,
     onCopy: (entryId: String) -> Unit = {},
+    onEdit: (entryId: String) -> Unit = {},
 ) {
     BackHandler(onBack = onBack)
+    val snackbar = remember { SnackbarHostState() }
+    val delete = rememberDeleteWithUndo(repository, snackbar)
 
     val account by remember(accountId) { repository.observeAccount(accountId) }.collectAsState(initial = null)
     val entries by remember(accountId) { repository.observeEntries(accountId) }.collectAsState(initial = null)
@@ -91,6 +97,7 @@ fun AccountDetailScreen(
     }
 
     Scaffold(
+        snackbarHost = { SnackbarHost(snackbar) },
         topBar = {
             TopAppBar(
                 title = { Text(account?.name ?: "", maxLines = 1, overflow = TextOverflow.Ellipsis) },
@@ -156,7 +163,20 @@ fun AccountDetailScreen(
                         Card(modifier = Modifier.fillMaxWidth()) {
                             list.forEachIndexed { index, entry ->
                                 if (index > 0) HorizontalDivider()
-                                EntryRow(entry, onClick = { selectedEntryId = entry.entry.id })
+                                key(entry.entry.id) {
+                                    SwipeableEntry(
+                                        entry,
+                                        onCopy = { onCopy(entry.entry.id) },
+                                        onDelete = { delete(entry) },
+                                        onEdit = { onEdit(entry.entry.id) },
+                                    ) {
+                                        EntryRow(
+                                            entry,
+                                            onClick = { selectedEntryId = entry.entry.id },
+                                            accountName = current.name,
+                                        )
+                                    }
+                                }
                             }
                         }
                     }
@@ -185,15 +205,15 @@ fun AccountDetailScreen(
         )
     }
 
-    // Looked up from the live list so the dialog reflects a reversal as soon as it's saved.
+    // Looked up from the live list so the dialog always shows what's saved now.
     entries?.firstOrNull { it.entry.id == selectedEntryId }?.let { selected ->
         EntryDetailsDialog(
             row = selected,
             onCopy = { selectedEntryId = null; onCopy(selected.entry.id) },
             onDismiss = { selectedEntryId = null },
-            onReverse = {
-                withContext(Dispatchers.IO) { repository.reverseEntry(selected.entry.id, System.currentTimeMillis()) }
-            },
+            accountName = account?.name,
+            onEdit = { selectedEntryId = null; onEdit(selected.entry.id) },
+            onDelete = { selectedEntryId = null; delete(selected) },
         )
     }
 }
@@ -264,27 +284,46 @@ private fun BalanceMismatchCard(check: BalanceCheck, currencyCode: String) {
 private fun entryTitle(row: EntryWithCategory): String {
     val entry = row.entry
     val base = when {
-        entry.kind == EntryKind.TRANSFER_OUT -> "Transfer to " + (row.transferAccountName ?: "another account")
-        entry.kind == EntryKind.TRANSFER_IN -> "Transfer from " + (row.transferAccountName ?: "another account")
+        entry.kind.isTransfer -> "Transfer"
         row.isReversal -> row.originalNote?.ifBlank { null } ?: row.categoryName ?: entry.kind.label()
         else -> entry.note.ifBlank { row.categoryName ?: entry.kind.label() }
     }
     return if (row.isReversal) "Reversal: $base" else base
 }
 
+/** "From → To" for a transfer, seen from the row's own account [accountName]. */
+private fun transferRoute(row: EntryWithCategory, accountName: String?): String {
+    val own = accountName ?: "this account"
+    val other = row.transferAccountName ?: "another account"
+    return if (row.entry.kind == EntryKind.TRANSFER_OUT) "$own → $other" else "$other → $own"
+}
+
+/**
+ * One line in a list. [accountName] is the row's own account. With [signedTransfer] a transfer shows
+ * whether money left or arrived (an account's page); across all accounts it shows just the amount.
+ */
 @Composable
-internal fun EntryRow(row: EntryWithCategory, onClick: () -> Unit, extraSubtitle: String? = null) {
+internal fun EntryRow(
+    row: EntryWithCategory,
+    onClick: () -> Unit,
+    accountName: String? = null,
+    extraSubtitle: String? = null,
+    signedTransfer: Boolean = true,
+) {
     val entry = row.entry
-    // Title: the note if there is one, else the category, else the kind.
-    // Subtitle: category (when the title is the note), "Reversed" if cancelled, then date.
+    // Title: the note if there is one, else the category, else the kind. A transfer is titled "Transfer".
+    // Subtitle: where the money went (transfers), category, "Reversed" if cancelled, then date.
     val subtitle = listOfNotNull(
-        extraSubtitle,
+        transferRoute(row, accountName).takeIf { entry.kind.isTransfer },
+        extraSubtitle?.takeIf { !entry.kind.isTransfer },
+        entry.note.takeIf { entry.kind.isTransfer && it.isNotBlank() },
         row.categoryName?.takeIf { entry.note.isNotBlank() && !row.isReversal },
         "Reversed".takeIf { row.isReversed },
         formatEntryDate(entry.occurredAtEpochMs),
     ).joinToString(" · ")
     // A cancelled pair stays visible but steps back, so live entries stand out.
     val muted = row.isReversed || row.isReversal
+    val neutral = entry.kind.isTransfer && !signedTransfer
     Row(
         modifier = Modifier
             .fillMaxWidth()
@@ -307,115 +346,70 @@ internal fun EntryRow(row: EntryWithCategory, onClick: () -> Unit, extraSubtitle
             )
         }
         Spacer(Modifier.width(12.dp))
+        val color = if (neutral) MaterialTheme.colorScheme.onSurface else amountColor(entry.amountMinor)
         Text(
-            formatSignedMoney(entry.amountMinor, entry.currencyCode),
-            color = amountColor(entry.amountMinor).copy(alpha = if (muted) 0.6f else 1f),
+            if (neutral) {
+                formatMoney(kotlin.math.abs(entry.amountMinor), entry.currencyCode)
+            } else {
+                formatSignedMoney(entry.amountMinor, entry.currencyCode)
+            },
+            color = color.copy(alpha = if (muted) 0.6f else 1f),
             fontWeight = FontWeight.Medium,
             textDecoration = if (row.isReversed) TextDecoration.LineThrough else null,
         )
     }
 }
 
+/** An entry's details, with the same actions as swiping its row (for anyone who can't swipe). */
 @Composable
 internal fun EntryDetailsDialog(
     row: EntryWithCategory,
     onDismiss: () -> Unit,
-    onReverse: suspend () -> Unit,
+    onCopy: () -> Unit,
+    onEdit: () -> Unit,
+    onDelete: () -> Unit,
     accountName: String? = null,
-    onCopy: (() -> Unit)? = null,
 ) {
     val entry = row.entry
-    var confirming by remember(entry.id) { mutableStateOf(false) }
-    var working by remember(entry.id) { mutableStateOf(false) }
-    var error by remember(entry.id) { mutableStateOf<String?>(null) }
-    val scope = rememberCoroutineScope()
-    val canReverse = !row.isReversal && !row.isReversed
-
     AlertDialog(
-        onDismissRequest = { if (!working) onDismiss() },
-        title = { Text(if (confirming) "Reverse this entry?" else entryTitle(row)) },
+        onDismissRequest = onDismiss,
+        title = { Text(entryTitle(row)) },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                if (confirming) {
-                    val undo = formatSignedMoney(-entry.amountMinor, entry.currencyCode)
-                    Text(
-                        if (entry.kind.isTransfer) {
-                            "This reverses both sides of the transfer (with ${row.transferAccountName ?: "the other account"}), " +
-                                "so the money goes back. Both originals stay in your history, marked as reversed."
-                        } else {
-                            "This records a reversal of $undo that cancels this ${entry.kind.label().lowercase()}. " +
-                                "The original stays in your history, marked as reversed, and the balance changes by $undo."
-                        },
-                    )
-                    Text(
-                        "A reversal can't be undone. If you reverse by mistake, record the entry again.",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
+                if (entry.kind.isTransfer) {
+                    DetailLine("Transfer", transferRoute(row, accountName))
                 } else {
                     accountName?.let { DetailLine("Account", it) }
-                    DetailLine("Amount", formatSignedMoney(entry.amountMinor, entry.currencyCode))
-                    DetailLine("Type", entry.kind.label())
-                    row.transferAccountName?.let {
-                        DetailLine(if (entry.kind == EntryKind.TRANSFER_OUT) "To" else "From", it)
+                }
+                DetailLine("Amount", formatSignedMoney(entry.amountMinor, entry.currencyCode))
+                DetailLine("Type", entry.kind.label())
+                if (!entry.kind.isTransfer) DetailLine("Category", row.categoryName ?: "Uncategorized")
+                DetailLine("Date", formatEntryDate(entry.occurredAtEpochMs))
+                if (entry.note.isNotBlank()) DetailLine("Note", entry.note)
+                when {
+                    row.isReversed -> Text(
+                        "Reversed. A matching reversal cancels this entry. Deleting removes both.",
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    row.isReversal -> Text(
+                        "This is a reversal. Deleting it also deletes the entry it cancels.",
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+                Row {
+                    if (row.canCopy) {
+                        TextButton(onClick = onCopy, modifier = Modifier.testTag("copy_entry")) { Text("Copy") }
                     }
-                    if (!entry.kind.isTransfer) DetailLine("Category", row.categoryName ?: "Uncategorized")
-                    DetailLine("Date", formatEntryDate(entry.occurredAtEpochMs))
-                    if (entry.note.isNotBlank()) DetailLine("Note", entry.note)
-                    when {
-                        row.isReversed -> Text(
-                            "Reversed. A matching reversal cancels this entry.",
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                        row.isReversal -> Text(
-                            "This reversal cancels “${entryTitle(row).removePrefix("Reversal: ")}”. " +
-                                "Reversals can't be reversed.",
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
+                    if (row.canEdit) {
+                        TextButton(onClick = onEdit, modifier = Modifier.testTag("edit_entry")) { Text("Edit") }
+                    }
+                    TextButton(onClick = onDelete, modifier = Modifier.testTag("delete_entry")) {
+                        Text("Delete", color = MaterialTheme.colorScheme.error)
                     }
                 }
-                if (!confirming && onCopy != null && !row.isReversal) {
-                    TextButton(onClick = onCopy, modifier = Modifier.testTag("copy_entry")) {
-                        Text(if (entry.kind.isTransfer) "Copy this transfer" else "Copy this entry")
-                    }
-                }
-                error?.let { Text(it, color = MaterialTheme.colorScheme.error) }
             }
         },
-        confirmButton = {
-            when {
-                confirming -> TextButton(
-                    enabled = !working,
-                    onClick = {
-                        working = true
-                        scope.launch {
-                            try {
-                                onReverse()
-                                onDismiss()
-                            } catch (e: Exception) {
-                                error = e.message ?: "Couldn't reverse the entry."
-                                working = false
-                                confirming = false
-                            }
-                        }
-                    },
-                    modifier = Modifier.testTag("confirm_reverse"),
-                ) { Text("Reverse", color = MaterialTheme.colorScheme.error) }
-                canReverse -> TextButton(
-                    onClick = { confirming = true; error = null },
-                    modifier = Modifier.testTag("reverse_entry"),
-                ) { Text("Reverse entry") }
-                else -> TextButton(onClick = onDismiss) { Text("Close") }
-            }
-        },
-        dismissButton = {
-            if (confirming || canReverse) {
-                TextButton(
-                    enabled = !working,
-                    onClick = { if (confirming) confirming = false else onDismiss() },
-                ) { Text(if (confirming) "Back" else "Close") }
-            }
-        },
+        confirmButton = { TextButton(onClick = onDismiss) { Text("Close") } },
     )
 }
 
