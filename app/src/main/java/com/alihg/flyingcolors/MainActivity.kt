@@ -312,6 +312,7 @@ private fun FlyingColorsApp(
                                 screen = Screen.DETAIL
                             },
                             onAddAccount = { showAddAccount = true },
+                            onEditAccount = { editAccountId = it },
                             onNewTransaction = newTransaction,
                             onCopy = startCopy,
                             onEdit = startEdit,

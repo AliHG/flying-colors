@@ -46,6 +46,13 @@ fun rememberDeleteWithUndo(repository: LedgerRepository, snackbar: SnackbarHostS
     }
 }
 
+private val editColor = Color(0xFF9A5B00)
+private val deleteColor = Color(0xFFB3261E)
+
+fun swipeEdit(onClick: () -> Unit) = SwipeAction("Edit", editColor, Color.White, "swipe_edit", onClick)
+
+fun swipeDelete(onClick: () -> Unit) = SwipeAction("Delete", deleteColor, Color.White, "swipe_delete", onClick)
+
 /** The swipe buttons for an entry row: Edit from the left; Copy, Delete and Edit from the right. */
 @Composable
 fun SwipeableEntry(
@@ -57,8 +64,8 @@ fun SwipeableEntry(
 ) {
     // Fixed, strongly different colours (white text), so Delete can't be mistaken for Edit in either theme.
     val copy = SwipeAction("Copy", Color(0xFF1565C0), Color.White, "swipe_copy", onCopy)
-    val delete = SwipeAction("Delete", Color(0xFFB3261E), Color.White, "swipe_delete", onDelete)
-    val edit = SwipeAction("Edit", Color(0xFF9A5B00), Color.White, "swipe_edit", onEdit)
+    val delete = swipeDelete(onDelete)
+    val edit = swipeEdit(onEdit)
     SwipeRow(
         leading = listOfNotNull(edit.takeIf { row.canEdit }),
         trailing = listOfNotNull(copy.takeIf { row.canCopy }, delete, edit.takeIf { row.canEdit }),
