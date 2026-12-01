@@ -38,12 +38,12 @@ private const val TRANSACTION_FILTER = """
 """
 
 /** Current schema version. Backups record it so a restore can check compatibility. */
-const val LEDGER_SCHEMA_VERSION = 7
+const val LEDGER_SCHEMA_VERSION = 8
 
 @Database(
     entities = [
         AccountEntity::class, CategoryEntity::class, LedgerEntryEntity::class, AuditEventEntity::class,
-        ManualRateEntity::class, ChangeLogEntity::class,
+        ManualRateEntity::class, ChangeLogEntity::class, DividerEntity::class,
     ],
     version = LEDGER_SCHEMA_VERSION,
     exportSchema = true,
@@ -57,7 +57,7 @@ interface LedgerDao {
     @Insert(onConflict = OnConflictStrategy.ABORT)
     suspend fun insertAccount(account: AccountEntity)
 
-    @Query("SELECT * FROM accounts ORDER BY name")
+    @Query("SELECT * FROM accounts ORDER BY sortOrder, name")
     suspend fun accounts(): List<AccountEntity>
 
     @Query("SELECT currencyCode FROM accounts WHERE id = :accountId")
@@ -66,7 +66,7 @@ interface LedgerDao {
     @Query("SELECT COUNT(*) FROM accounts")
     suspend fun accountCount(): Int
 
-    @Query("SELECT * FROM accounts ORDER BY name")
+    @Query("SELECT * FROM accounts ORDER BY sortOrder, name")
     fun observeAccounts(): kotlinx.coroutines.flow.Flow<List<AccountEntity>>
 
     @Query("SELECT * FROM accounts WHERE id = :accountId")
@@ -169,6 +169,41 @@ interface LedgerDao {
     /** The bare facts of every entry, for the month headers (which must cover all months, however many rows). */
     @Query("SELECT occurredAtEpochMs, currencyCode, kind, amountMinor FROM ledger_entries")
     fun observeMoneyMoves(): kotlinx.coroutines.flow.Flow<List<MoneyMove>>
+
+    // --- The account list: dividers and order ---
+
+    @Query("SELECT * FROM account_dividers ORDER BY sortOrder, name")
+    fun observeDividers(): kotlinx.coroutines.flow.Flow<List<DividerEntity>>
+
+    @Query("SELECT * FROM account_dividers ORDER BY sortOrder, name")
+    suspend fun dividers(): List<DividerEntity>
+
+    @Query("SELECT * FROM account_dividers WHERE id = :id")
+    suspend fun divider(id: String): DividerEntity?
+
+    @Insert(onConflict = OnConflictStrategy.ABORT)
+    suspend fun insertDivider(divider: DividerEntity)
+
+    @androidx.room.Update
+    suspend fun updateDivider(divider: DividerEntity): Int
+
+    @Query("DELETE FROM account_dividers WHERE id = :id")
+    suspend fun deleteDivider(id: String): Int
+
+    @Insert(onConflict = OnConflictStrategy.ABORT)
+    suspend fun insertDividers(dividers: List<DividerEntity>)
+
+    @Query("DELETE FROM account_dividers")
+    suspend fun deleteAllDividers()
+
+    @Query("UPDATE accounts SET sortOrder = :sortOrder WHERE id = :id")
+    suspend fun setAccountSortOrder(id: String, sortOrder: Int)
+
+    @Query("UPDATE account_dividers SET sortOrder = :sortOrder WHERE id = :id")
+    suspend fun setDividerSortOrder(id: String, sortOrder: Int)
+
+    @Query("UPDATE accounts SET iconKey = :iconKey, colorKey = :colorKey, updatedAtEpochMs = :nowEpochMs WHERE id = :id")
+    suspend fun setAccountLook(id: String, iconKey: String, colorKey: String, nowEpochMs: Long): Int
 
     // --- Delete, edit and undo ---
 

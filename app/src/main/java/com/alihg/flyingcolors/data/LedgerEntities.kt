@@ -6,6 +6,23 @@ import androidx.room.ForeignKey
 import androidx.room.Index
 import androidx.room.PrimaryKey
 
+const val DEFAULT_ICON_KEY = "card"
+const val DEFAULT_COLOR_KEY = "blue"
+
+/** A named line in the account list; the accounts after it, up to the next divider, are its group. */
+@Entity(tableName = "account_dividers")
+data class DividerEntity(
+    @PrimaryKey val id: String,
+    /** May be blank. */
+    val name: String,
+    val showSum: Boolean,
+    /** The currency the group's total is shown in. */
+    val sumCurrency: String,
+    val sortOrder: Int,
+    val createdAtEpochMs: Long,
+    val updatedAtEpochMs: Long,
+)
+
 @Entity(tableName = "accounts")
 data class AccountEntity(
     @PrimaryKey val id: String,
@@ -20,6 +37,14 @@ data class AccountEntity(
      */
     @ColumnInfo(defaultValue = "0")
     val showInDefaultCurrency: Boolean = false,
+    /** Position in the one list shared with dividers. */
+    @ColumnInfo(defaultValue = "0")
+    val sortOrder: Int = 0,
+    /** Names of the icon and colour. Unknown names show the default, so newer backups still restore. */
+    @ColumnInfo(defaultValue = "card")
+    val iconKey: String = DEFAULT_ICON_KEY,
+    @ColumnInfo(defaultValue = "blue")
+    val colorKey: String = DEFAULT_COLOR_KEY,
 )
 
 /**

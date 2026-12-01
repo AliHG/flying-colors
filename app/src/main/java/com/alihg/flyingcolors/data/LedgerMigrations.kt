@@ -7,7 +7,7 @@ import androidx.sqlite.db.SupportSQLiteDatabase
  * Every schema change gets an explicit, tested migration (see LedgerMigrationTest).
  * The SQL must match the exported schema in app/schemas/ exactly, or Room refuses to open the DB.
  */
-val LEDGER_MIGRATIONS: Array<Migration> = arrayOf(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6, MIGRATION_6_7)
+val LEDGER_MIGRATIONS: Array<Migration> = arrayOf(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6, MIGRATION_6_7, MIGRATION_7_8)
 
 /**
  * v1 -> v2: adds categories, and gives every entry an explicit kind.
@@ -107,6 +107,27 @@ object MIGRATION_6_7 : Migration(6, 7) {
             "CREATE TABLE IF NOT EXISTS `change_log` (`id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL, " +
                 "`action` TEXT NOT NULL, `beforeJson` TEXT NOT NULL, `afterJson` TEXT NOT NULL, " +
                 "`createdAtEpochMs` INTEGER NOT NULL, `undoneAtEpochMs` INTEGER)",
+        )
+    }
+}
+
+/**
+ * v7 -> v8: a position, icon and colour for each account, and dividers in the account list. Existing
+ * accounts are numbered by name, the order they were shown in, so nothing moves.
+ */
+object MIGRATION_7_8 : Migration(7, 8) {
+    override fun migrate(db: SupportSQLiteDatabase) {
+        db.execSQL("ALTER TABLE `accounts` ADD COLUMN `sortOrder` INTEGER NOT NULL DEFAULT 0")
+        db.execSQL("ALTER TABLE `accounts` ADD COLUMN `iconKey` TEXT NOT NULL DEFAULT 'card'")
+        db.execSQL("ALTER TABLE `accounts` ADD COLUMN `colorKey` TEXT NOT NULL DEFAULT 'blue'")
+        db.execSQL(
+            "UPDATE `accounts` SET `sortOrder` = (SELECT COUNT(*) FROM `accounts` AS a2 " +
+                "WHERE a2.name < accounts.name OR (a2.name = accounts.name AND a2.id < accounts.id))",
+        )
+        db.execSQL(
+            "CREATE TABLE IF NOT EXISTS `account_dividers` (`id` TEXT NOT NULL, `name` TEXT NOT NULL, " +
+                "`showSum` INTEGER NOT NULL, `sumCurrency` TEXT NOT NULL, `sortOrder` INTEGER NOT NULL, " +
+                "`createdAtEpochMs` INTEGER NOT NULL, `updatedAtEpochMs` INTEGER NOT NULL, PRIMARY KEY(`id`))",
         )
     }
 }

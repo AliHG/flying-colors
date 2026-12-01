@@ -251,4 +251,37 @@ class LedgerMigrationTest {
         helper.runMigrationsAndValidate(dbName, 7, true, *LEDGER_MIGRATIONS).close()
         InstrumentationRegistry.getInstrumentation().targetContext.deleteDatabase(dbName)
     }
+
+    @Test
+    fun migrate7To8_numbersAccountsByNameAndKeepsEverything() {
+        helper.createDatabase(dbName, 7).apply {
+            execSQL("INSERT INTO accounts VALUES ('c', 'Cash', 'USD', 1525, 1, 4, 1)")
+            execSQL("INSERT INTO accounts VALUES ('b', 'Bank', 'EUR', 0, 2, 2, 0)")
+            execSQL("INSERT INTO ledger_entries VALUES ('e1', 'c', 'INCOME', 1525, 'USD', NULL, 'Salary', 2, 2, NULL, NULL)")
+            close()
+        }
+        val migrated = helper.runMigrationsAndValidate(dbName, 8, true, MIGRATION_7_8)
+        migrated.query("SELECT id, sortOrder, iconKey, colorKey, balanceMinor, showInDefaultCurrency FROM accounts ORDER BY sortOrder").use { c ->
+            c.moveToNext()
+            assertEquals(listOf("b", 0, "card", "blue", 0L, 0), listOf(c.getString(0), c.getInt(1), c.getString(2), c.getString(3), c.getLong(4), c.getInt(5)))
+            c.moveToNext()
+            assertEquals(listOf("c", 1, "card", "blue", 1525L, 1), listOf(c.getString(0), c.getInt(1), c.getString(2), c.getString(3), c.getLong(4), c.getInt(5)))
+        }
+        migrated.query("SELECT COUNT(*) FROM account_dividers").use { c -> c.moveToFirst(); assertEquals(0, c.getInt(0)) }
+        migrated.query("SELECT COUNT(*) FROM ledger_entries").use { c -> c.moveToFirst(); assertEquals(1, c.getInt(0)) }
+        migrated.close()
+        InstrumentationRegistry.getInstrumentation().targetContext.deleteDatabase(dbName)
+    }
+
+    @Test
+    fun migrate1To8_fullPathValidates() {
+        helper.createDatabase(dbName, 1).apply {
+            execSQL("INSERT INTO accounts VALUES ('cash', 'Cash', 'USD', 1525, 1, 3)")
+            execSQL("INSERT INTO ledger_entries VALUES ('e1', 'cash', 2550, 'USD', 'Salary', 2, 2)")
+            execSQL("INSERT INTO ledger_entries VALUES ('e2', 'cash', -1025, 'USD', 'Groceries', 3, 3)")
+            close()
+        }
+        helper.runMigrationsAndValidate(dbName, 8, true, *LEDGER_MIGRATIONS).close()
+        InstrumentationRegistry.getInstrumentation().targetContext.deleteDatabase(dbName)
+    }
 }

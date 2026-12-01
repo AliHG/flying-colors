@@ -122,7 +122,16 @@ class LedgerRepository(private val database: LedgerDatabase) {
      * Renames an account and/or changes its currency. The currency can only change while the account
      * has no entries, so existing history is never reinterpreted in another currency.
      */
-    suspend fun updateAccount(accountId: String, name: String, currencyCode: String, nowEpochMs: Long) {
+    suspend fun updateAccount(
+        accountId: String,
+        name: String,
+        currencyCode: String,
+        nowEpochMs: Long,
+        /** Null keeps the current value. */
+        iconKey: String? = null,
+        colorKey: String? = null,
+        showInDefaultCurrency: Boolean? = null,
+    ) {
         val cleanName = name.trim()
         val cleanCurrency = currencyCode.trim().uppercase()
         require(cleanName.isNotEmpty()) { "Account name is required." }
@@ -139,9 +148,112 @@ class LedgerRepository(private val database: LedgerDatabase) {
                     "This account already has entries, so its currency can't change. Create a new account instead."
                 }
             }
-            if (cleanName == current.name && cleanCurrency == current.currencyCode) return@withTransaction
+            val icon = iconKey ?: current.iconKey
+            val color = colorKey ?: current.colorKey
+            val show = showInDefaultCurrency ?: current.showInDefaultCurrency
+            if (cleanName == current.name && cleanCurrency == current.currencyCode && icon == current.iconKey &&
+                color == current.colorKey && show == current.showInDefaultCurrency
+            ) {
+                return@withTransaction
+            }
+            dao.setAccountLook(accountId, icon, color, nowEpochMs)
+            dao.setShowInDefaultCurrency(accountId, show, nowEpochMs)
             dao.updateAccountDetails(accountId, cleanName, cleanCurrency, nowEpochMs)
             dao.insertAuditEvent(AuditEventEntity(UUID.randomUUID().toString(), accountId, "account_updated", 1, nowEpochMs))
+        }
+    }
+
+    fun observeDividers(): Flow<List<DividerEntity>> = dao.observeDividers()
+
+    /** Accounts and dividers in their shared order. */
+    private suspend fun listIds(): List<String> {
+        val accounts = dao.accounts().map { Triple(it.sortOrder, 1, it.id) to it.name }
+        val dividers = dao.dividers().map { Triple(it.sortOrder, 0, it.id) to it.name }
+        return (accounts + dividers)
+            .sortedWith(compareBy({ it.first.first }, { it.first.second }, { it.second }, { it.first.third }))
+            .map { it.first.third }
+    }
+
+    /** Writes positions 0..n for [ids]; an id is either an account or a divider. */
+    private suspend fun renumber(ids: List<String>) {
+        ids.forEachIndexed { index, id ->
+            dao.setAccountSortOrder(id, index)
+            dao.setDividerSortOrder(id, index)
+        }
+    }
+
+    private suspend fun audit(aggregateId: String, type: String, nowEpochMs: Long) =
+        dao.insertAuditEvent(AuditEventEntity(UUID.randomUUID().toString(), aggregateId, type, 1, nowEpochMs))
+
+    /** Moves an account or divider so it ends up at [toIndex] (counted without itself). */
+    suspend fun moveListItem(itemId: String, toIndex: Int, nowEpochMs: Long) {
+        database.withTransaction {
+            val ids = listIds()
+            require(itemId in ids) { "That item isn't in the list." }
+            val moved = ids.filter { it != itemId }.toMutableList()
+            moved.add(toIndex.coerceIn(0, moved.size), itemId)
+            if (moved == ids) return@withTransaction
+            renumber(moved)
+            audit(itemId, "account_list_reordered", nowEpochMs)
+        }
+    }
+
+    /** A new divider at [atIndex]; like the spare divider, it starts without a name. */
+    suspend fun createDivider(atIndex: Int, sumCurrency: String, nowEpochMs: Long, name: String = ""): DividerEntity {
+        require(isValidCurrencyCode(sumCurrency)) { "Unknown currency code: $sumCurrency" }
+        return database.withTransaction {
+            val divider = DividerEntity(
+                id = UUID.randomUUID().toString(), name = cleanDividerName(name), showSum = true,
+                sumCurrency = sumCurrency, sortOrder = atIndex, createdAtEpochMs = nowEpochMs,
+                updatedAtEpochMs = nowEpochMs,
+            )
+            insertDividerAt(divider, atIndex)
+            audit(divider.id, "divider_created", nowEpochMs)
+            divider
+        }
+    }
+
+    private suspend fun insertDividerAt(divider: DividerEntity, atIndex: Int) {
+        val ids = listIds().toMutableList()
+        ids.add(atIndex.coerceIn(0, ids.size), divider.id)
+        dao.insertDivider(divider)
+        renumber(ids)
+    }
+
+    private fun cleanDividerName(name: String): String {
+        val clean = name.trim()
+        require(clean.length <= MAX_ACCOUNT_NAME_LENGTH) { "Name is too long." }
+        return clean
+    }
+
+    suspend fun updateDivider(id: String, name: String, showSum: Boolean, sumCurrency: String, nowEpochMs: Long) {
+        require(isValidCurrencyCode(sumCurrency)) { "Unknown currency code: $sumCurrency" }
+        database.withTransaction {
+            val current = checkNotNull(dao.divider(id)) { "Divider does not exist." }
+            val next = current.copy(name = cleanDividerName(name), showSum = showSum, sumCurrency = sumCurrency)
+            if (next == current) return@withTransaction
+            check(dao.updateDivider(next.copy(updatedAtEpochMs = nowEpochMs)) == 1) { "Divider does not exist." }
+            audit(id, "divider_updated", nowEpochMs)
+        }
+    }
+
+    /** Removes only the line: its accounts join the group above. Returns it, for [restoreDivider]. */
+    suspend fun deleteDivider(id: String, nowEpochMs: Long): DividerEntity = database.withTransaction {
+        val ids = listIds()
+        val divider = checkNotNull(dao.divider(id)) { "Divider does not exist." }
+            .copy(sortOrder = ids.indexOf(id))
+        check(dao.deleteDivider(id) == 1) { "Divider does not exist." }
+        renumber(ids.filter { it != id })
+        audit(id, "divider_deleted", nowEpochMs)
+        divider
+    }
+
+    /** Puts a just-deleted divider back where it was. */
+    suspend fun restoreDivider(divider: DividerEntity, nowEpochMs: Long) {
+        database.withTransaction {
+            if (dao.divider(divider.id) != null) return@withTransaction
+            insertDividerAt(divider, divider.sortOrder)
+            audit(divider.id, "divider_restored", nowEpochMs)
         }
     }
 
@@ -164,6 +276,7 @@ class LedgerRepository(private val database: LedgerDatabase) {
         database.withTransaction {
             deleteBlocker(accountId)?.let { throw IllegalArgumentException(it) }
             check(dao.deleteAccount(accountId) == 1) { "Account does not exist." }
+            renumber(listIds())
             dao.insertAuditEvent(AuditEventEntity(UUID.randomUUID().toString(), accountId, "account_deleted", 1, nowEpochMs))
         }
     }
@@ -183,6 +296,8 @@ class LedgerRepository(private val database: LedgerDatabase) {
         currencyCode: String,
         nowEpochMs: Long,
         showInDefaultCurrency: Boolean = false,
+        iconKey: String = DEFAULT_ICON_KEY,
+        colorKey: String = DEFAULT_COLOR_KEY,
     ) {
         val cleanName = name.trim()
         val cleanCurrency = currencyCode.trim().uppercase()
@@ -198,6 +313,10 @@ class LedgerRepository(private val database: LedgerDatabase) {
                 createdAtEpochMs = nowEpochMs,
                 updatedAtEpochMs = nowEpochMs,
                 showInDefaultCurrency = showInDefaultCurrency,
+                // New accounts go to the end of the list.
+                sortOrder = listIds().size,
+                iconKey = iconKey,
+                colorKey = colorKey,
             )
             dao.insertAccount(account)
             dao.insertAuditEvent(
@@ -225,6 +344,7 @@ class LedgerRepository(private val database: LedgerDatabase) {
             auditEvents = dao.allAuditEvents(),
             manualRates = dao.allManualRates(),
             changeLog = dao.allChanges(),
+            dividers = dao.dividers(),
         )
     }
 
@@ -237,6 +357,7 @@ class LedgerRepository(private val database: LedgerDatabase) {
         database.withTransaction {
             dao.deleteAllAuditEvents()
             dao.deleteAllChanges()
+            dao.deleteAllDividers()
             dao.deleteAllManualRates()
             dao.deleteAllReversals()
             dao.deleteAllEntries()
@@ -252,6 +373,7 @@ class LedgerRepository(private val database: LedgerDatabase) {
             dao.insertAuditEvents(snapshot.auditEvents)
             dao.insertManualRates(snapshot.manualRates)
             dao.insertChanges(snapshot.changeLog)
+            dao.insertDividers(snapshot.dividers)
             dao.insertAuditEvent(
                 AuditEventEntity(UUID.randomUUID().toString(), "ledger", "ledger_restored", 1, nowEpochMs),
             )

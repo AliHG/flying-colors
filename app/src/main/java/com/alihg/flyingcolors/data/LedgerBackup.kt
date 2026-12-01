@@ -19,6 +19,8 @@ data class LedgerSnapshot(
     val manualRates: List<ManualRateEntity> = emptyList(),
     /** The undo history, added in schema v7; older backups have none. */
     val changeLog: List<ChangeLogEntity> = emptyList(),
+    /** Account-list dividers, added in schema v8; older backups have none. */
+    val dividers: List<DividerEntity> = emptyList(),
 )
 
 class InvalidBackupException(message: String) : Exception(message)
@@ -91,6 +93,12 @@ fun LedgerSnapshot.validate() {
         if (!ratePairs.add(setOf(rate.baseCode, rate.quoteCode))) fail("a currency pair has two manual rates.")
     }
 
+    if (dividers.map { it.id }.toSet().size != dividers.size) fail("duplicate dividers.")
+    for (divider in dividers) {
+        if (divider.id in accountsById) fail("a divider and an account share an id.")
+        if (!isValidCurrencyCode(divider.sumCurrency)) fail("a divider's total has an unknown currency.")
+    }
+
     if (changeLog.map { it.id }.toSet().size != changeLog.size) fail("duplicate history records.")
     for (change in changeLog) {
         if (change.action != CHANGE_DELETED && change.action != CHANGE_EDITED) fail("an unknown kind of history record.")
@@ -118,6 +126,12 @@ object LedgerSnapshotJson {
                     .put("balanceMinor", a.balanceMinor).put("createdAtEpochMs", a.createdAtEpochMs)
                     .put("updatedAtEpochMs", a.updatedAtEpochMs)
                     .put("showInDefaultCurrency", a.showInDefaultCurrency)
+                    .put("sortOrder", a.sortOrder).put("iconKey", a.iconKey).put("colorKey", a.colorKey)
+            }))
+            .put("dividers", JSONArray(snapshot.dividers.map { d ->
+                JSONObject().put("id", d.id).put("name", d.name).put("showSum", d.showSum)
+                    .put("sumCurrency", d.sumCurrency).put("sortOrder", d.sortOrder)
+                    .put("createdAtEpochMs", d.createdAtEpochMs).put("updatedAtEpochMs", d.updatedAtEpochMs)
             }))
             .put("categories", JSONArray(snapshot.categories.map { c ->
                 JSONObject().put("id", c.id).put("name", c.name).put("kind", c.kind.name)
@@ -146,6 +160,10 @@ object LedgerSnapshotJson {
         val text = GZIPInputStream(ByteArrayInputStream(bytes)).use { it.readBytes() }.toString(Charsets.UTF_8)
         val root = JSONObject(text)
         if (root.getString("format") != FORMAT) throw InvalidBackupException("This file isn't a Flying Colors backup.")
+        // Before v8 accounts had no position: they were listed by name, so keep that order.
+        val nameOrder: Map<String, Int> = root.getJSONArray("accounts").objects()
+            .sortedWith(compareBy({ it.getString("name") }, { it.getString("id") }))
+            .mapIndexed { index, o -> o.getString("id") to index }.toMap()
         LedgerSnapshot(
             schemaVersion = root.getInt("schemaVersion"),
             createdAtEpochMs = root.getLong("createdAtEpochMs"),
@@ -155,6 +173,9 @@ object LedgerSnapshotJson {
                     balanceMinor = o.getLong("balanceMinor"), createdAtEpochMs = o.getLong("createdAtEpochMs"),
                     updatedAtEpochMs = o.getLong("updatedAtEpochMs"),
                     showInDefaultCurrency = o.optBoolean("showInDefaultCurrency", false), // absent in v3 backups
+                    sortOrder = if (o.has("sortOrder")) o.getInt("sortOrder") else nameOrder.getValue(o.getString("id")),
+                    iconKey = o.optString("iconKey", DEFAULT_ICON_KEY),
+                    colorKey = o.optString("colorKey", DEFAULT_COLOR_KEY),
                 )
             },
             categories = root.getJSONArray("categories").objects().map { o ->
@@ -164,6 +185,13 @@ object LedgerSnapshotJson {
                 )
             },
             entries = root.getJSONArray("entries").objects().map(::entryFromJson),
+            dividers = root.optJSONArray("dividers")?.objects()?.map { o ->
+                DividerEntity(
+                    id = o.getString("id"), name = o.getString("name"), showSum = o.getBoolean("showSum"),
+                    sumCurrency = o.getString("sumCurrency"), sortOrder = o.getInt("sortOrder"),
+                    createdAtEpochMs = o.getLong("createdAtEpochMs"), updatedAtEpochMs = o.getLong("updatedAtEpochMs"),
+                )
+            } ?: emptyList(),
             // Absent before schema v7.
             changeLog = root.optJSONArray("changeLog")?.objects()?.map { o ->
                 ChangeLogEntity(
