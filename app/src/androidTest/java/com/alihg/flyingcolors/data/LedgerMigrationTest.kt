@@ -222,4 +222,33 @@ class LedgerMigrationTest {
         helper.runMigrationsAndValidate(dbName, 6, true, *LEDGER_MIGRATIONS).close()
         InstrumentationRegistry.getInstrumentation().targetContext.deleteDatabase(dbName)
     }
+
+    @Test
+    fun migrate6To7_addsEmptyHistoryAndKeepsData() {
+        helper.createDatabase(dbName, 6).apply {
+            execSQL("INSERT INTO accounts VALUES ('cash', 'Cash', 'USD', 1525, 1, 4, 0)")
+            execSQL("INSERT INTO ledger_entries VALUES ('e1', 'cash', 'INCOME', 2550, 'USD', NULL, 'Salary', 2, 2, NULL, NULL)")
+            execSQL("INSERT INTO ledger_entries VALUES ('e2', 'cash', 'EXPENSE', -1025, 'USD', NULL, 'Groceries', 3, 3, NULL, NULL)")
+            close()
+        }
+        val migrated = helper.runMigrationsAndValidate(dbName, 7, true, MIGRATION_6_7)
+        migrated.query("SELECT COUNT(*), SUM(amountMinor) FROM ledger_entries").use { c ->
+            c.moveToFirst(); assertEquals(2, c.getInt(0)); assertEquals(1525L, c.getLong(1))
+        }
+        migrated.query("SELECT COUNT(*) FROM change_log").use { c -> c.moveToFirst(); assertEquals(0, c.getInt(0)) }
+        migrated.close()
+        InstrumentationRegistry.getInstrumentation().targetContext.deleteDatabase(dbName)
+    }
+
+    @Test
+    fun migrate1To7_fullPathValidates() {
+        helper.createDatabase(dbName, 1).apply {
+            execSQL("INSERT INTO accounts VALUES ('cash', 'Cash', 'USD', 1525, 1, 3)")
+            execSQL("INSERT INTO ledger_entries VALUES ('e1', 'cash', 2550, 'USD', 'Salary', 2, 2)")
+            execSQL("INSERT INTO ledger_entries VALUES ('e2', 'cash', -1025, 'USD', 'Groceries', 3, 3)")
+            close()
+        }
+        helper.runMigrationsAndValidate(dbName, 7, true, *LEDGER_MIGRATIONS).close()
+        InstrumentationRegistry.getInstrumentation().targetContext.deleteDatabase(dbName)
+    }
 }

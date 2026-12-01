@@ -122,6 +122,9 @@ class LedgerRepository(private val database: LedgerDatabase) {
             val current = checkNotNull(dao.accounts().firstOrNull { it.id == accountId }) { "Account does not exist." }
             require(dao.countAccountsNamed(cleanName, excludeId = accountId) == 0) { "You already have an account with this name." }
             if (cleanCurrency != current.currencyCode) {
+                require(!hasUndoHistory(accountId)) {
+                    "The Change log can still restore entries to this account, so its currency can't change."
+                }
                 require(dao.entryCount(accountId) == 0) {
                     "This account already has entries, so its currency can't change. Create a new account instead."
                 }
@@ -132,10 +135,15 @@ class LedgerRepository(private val database: LedgerDatabase) {
         }
     }
 
+    /** True while some delete or edit that could still be undone would put an entry back into this account. */
+    private suspend fun hasUndoHistory(accountId: String): Boolean =
+        dao.activeChanges().any { change -> change.before.any { it.accountId == accountId } }
+
     /** Why an account can't be deleted right now, or null if it can. */
     suspend fun deleteBlocker(accountId: String): String? = database.withTransaction {
         when {
             dao.entryCount(accountId) > 0 -> "Accounts with entries can't be deleted, so their history is kept."
+            hasUndoHistory(accountId) -> "The Change log can still restore entries to this account, so it can't be deleted yet."
             dao.accountCount() <= 1 -> "You need at least one account."
             else -> null
         }
@@ -206,6 +214,7 @@ class LedgerRepository(private val database: LedgerDatabase) {
             entries = dao.allEntries(),
             auditEvents = dao.allAuditEvents(),
             manualRates = dao.allManualRates(),
+            changeLog = dao.allChanges(),
         )
     }
 
@@ -217,6 +226,7 @@ class LedgerRepository(private val database: LedgerDatabase) {
         snapshot.validate()
         database.withTransaction {
             dao.deleteAllAuditEvents()
+            dao.deleteAllChanges()
             dao.deleteAllManualRates()
             dao.deleteAllReversals()
             dao.deleteAllEntries()
@@ -231,6 +241,7 @@ class LedgerRepository(private val database: LedgerDatabase) {
             dao.insertEntries(reversals)
             dao.insertAuditEvents(snapshot.auditEvents)
             dao.insertManualRates(snapshot.manualRates)
+            dao.insertChanges(snapshot.changeLog)
             dao.insertAuditEvent(
                 AuditEventEntity(UUID.randomUUID().toString(), "ledger", "ledger_restored", 1, nowEpochMs),
             )
@@ -302,6 +313,168 @@ class LedgerRepository(private val database: LedgerDatabase) {
             reversal
         }
         reversals.first()
+    }
+
+    fun observeChanges(limit: Int = HISTORY_LIMIT): Flow<List<ChangeLogEntity>> = dao.observeChanges(limit)
+
+    /**
+     * Deletes an entry and keeps it in the change log so it can be brought back. Takes everything that only
+     * makes sense together: both sides of a transfer, and an entry with its reversal. Balances are
+     * corrected and everything succeeds or fails together. Returns the change id, for [undoChange].
+     */
+    suspend fun deleteEntry(entryId: String, nowEpochMs: Long): Long = database.withTransaction {
+        val entries = linkedEntries(entryId)
+        removeEntries(entries, nowEpochMs)
+        record(CHANGE_DELETED, entries, emptyList(), entryId, "ledger_entry_deleted", nowEpochMs)
+    }
+
+    /**
+     * Changes an entry in place (same id), keeping the old values in the change log so the edit can be
+     * undone. The account and the type stay the same; a transfer's two sides change together.
+     * Reversed entries and reversals can't be edited. Returns the change id, or null if nothing changed.
+     */
+    suspend fun updateEntry(entryId: String, edit: EntryEdit, nowEpochMs: Long): Long? {
+        require(edit.amountMinor > 0L) { "Amount must be above zero." }
+        require(edit.note.trim().length <= MAX_NOTE_LENGTH) { "Note is too long." }
+        return database.withTransaction {
+            val entry = checkNotNull(dao.entry(entryId)) { "Entry does not exist." }
+            val group = entry.transferGroupId
+            val before = if (group == null) listOf(entry) else dao.transferSides(group)
+            require(before.all { it.reversesEntryId == null && !dao.isReversed(it.id) }) {
+                "A reversed entry can't be edited. You can delete it."
+            }
+            val after = if (group == null) {
+                edit.categoryId?.let { id ->
+                    val categoryKind = checkNotNull(dao.categoryKind(id)) { "Category does not exist." }
+                    require(categoryKind == entry.kind) { "That category is for another type of entry." }
+                }
+                listOf(
+                    entry.copy(
+                        amountMinor = if (entry.kind.isInflow) edit.amountMinor else -edit.amountMinor,
+                        categoryId = edit.categoryId,
+                        note = edit.note.trim(),
+                        occurredAtEpochMs = edit.occurredAtEpochMs,
+                    ),
+                )
+            } else {
+                check(before.size == 2) { "The other side of this transfer is missing." }
+                val out = before.first { it.kind == EntryKind.TRANSFER_OUT }
+                val into = before.first { it.kind == EntryKind.TRANSFER_IN }
+                val toId = requireNotNull(edit.toAccountId) { "Pick where the money goes." }
+                val received = requireNotNull(edit.receivedMinor) { "Enter the amount received." }
+                require(toId != out.accountId) { "Pick two different accounts." }
+                require(received > 0L) { "Amounts must be above zero." }
+                val toCurrency = checkNotNull(dao.accountCurrency(toId)) { "Account does not exist." }
+                if (toCurrency == out.currencyCode) {
+                    require(edit.amountMinor == received) { "Both accounts use $toCurrency, so the amounts must match." }
+                }
+                listOf(
+                    out.copy(amountMinor = -edit.amountMinor, note = edit.note.trim(), occurredAtEpochMs = edit.occurredAtEpochMs),
+                    into.copy(
+                        accountId = toId, currencyCode = toCurrency, amountMinor = received,
+                        note = edit.note.trim(), occurredAtEpochMs = edit.occurredAtEpochMs,
+                    ),
+                )
+            }
+            if (after.toSet() == before.toSet()) return@withTransaction null
+            replaceEntries(before, after, nowEpochMs)
+            record(CHANGE_EDITED, before, after, entryId, "ledger_entry_edited", nowEpochMs)
+        }
+    }
+
+    /**
+     * Puts a deleted or edited entry back as it was. Refused, with the reason, when that is no longer
+     * safe: already undone, a newer change touches the same entry, the entry isn't as this change left it,
+     * or an account or category it needs has gone or changed.
+     */
+    suspend fun undoChange(changeId: Long, nowEpochMs: Long) {
+        database.withTransaction {
+            val change = checkNotNull(dao.change(changeId)) { "That change doesn't exist." }
+            check(change.undoneAtEpochMs == null) { "This change has already been undone." }
+            check(dao.activeChanges().none { it.id > change.id && it.entryIds.any(change.entryIds::contains) }) {
+                "Undo the newer change to this entry first."
+            }
+            val before = change.before
+            val after = change.after
+            if (change.action == CHANGE_DELETED) {
+                check(before.all { dao.entry(it.id) == null }) { "This entry is already back." }
+            } else {
+                check(after.all { dao.entry(it.id) == it }) { "This entry has changed since, so the edit can't be undone." }
+            }
+            for (entry in before) {
+                val currency = checkNotNull(dao.accountCurrency(entry.accountId)) {
+                    "Its account no longer exists, so this can't be undone."
+                }
+                check(currency == entry.currencyCode) { "Its account now uses $currency, so this can't be undone." }
+                entry.categoryId?.let {
+                    check(dao.categoryKind(it) == entry.kind) { "Its category no longer exists, so this can't be undone." }
+                }
+            }
+            if (change.action == CHANGE_DELETED) insertEntriesWithBalances(before, nowEpochMs) else replaceEntries(after, before, nowEpochMs)
+            check(dao.markUndone(change.id, nowEpochMs) == 1) { "This change has already been undone." }
+            dao.insertAuditEvent(
+                AuditEventEntity(UUID.randomUUID().toString(), before.first().id, "change_undone", 1, nowEpochMs),
+            )
+        }
+    }
+
+    /** The entry plus everything tied to it: transfer sides, its reversal, or what it reverses. */
+    private suspend fun linkedEntries(entryId: String): List<LedgerEntryEntity> {
+        val found = LinkedHashMap<String, LedgerEntryEntity>()
+        val queue = ArrayDeque(listOf(checkNotNull(dao.entry(entryId)) { "Entry does not exist." }))
+        while (queue.isNotEmpty()) {
+            val next = queue.removeFirst()
+            if (found.put(next.id, next) != null) continue
+            next.transferGroupId?.let { queue.addAll(dao.transferSides(it)) }
+            dao.reversalOf(next.id)?.let(queue::add)
+            next.reversesEntryId?.let { id -> dao.entry(id)?.let(queue::add) }
+        }
+        return found.values.toList()
+    }
+
+    private suspend fun adjustBalance(accountId: String, delta: Long, nowEpochMs: Long) {
+        check(dao.applyBalanceDelta(accountId, delta, nowEpochMs) == 1) { "Account does not exist." }
+    }
+
+    private suspend fun removeEntries(entries: List<LedgerEntryEntity>, nowEpochMs: Long) {
+        // Reversals first: they point at their originals.
+        for (entry in entries.sortedBy { it.reversesEntryId == null }) {
+            adjustBalance(entry.accountId, -entry.amountMinor, nowEpochMs)
+            check(dao.deleteEntry(entry.id) == 1) { "Entry does not exist." }
+        }
+    }
+
+    private suspend fun insertEntriesWithBalances(entries: List<LedgerEntryEntity>, nowEpochMs: Long) {
+        for (entry in entries.sortedBy { it.reversesEntryId != null }) {
+            adjustBalance(entry.accountId, entry.amountMinor, nowEpochMs)
+            dao.insertEntry(entry)
+        }
+    }
+
+    private suspend fun replaceEntries(from: List<LedgerEntryEntity>, to: List<LedgerEntryEntity>, nowEpochMs: Long) {
+        for (entry in from) adjustBalance(entry.accountId, -entry.amountMinor, nowEpochMs)
+        for (entry in to) {
+            adjustBalance(entry.accountId, entry.amountMinor, nowEpochMs)
+            check(dao.updateEntry(entry) == 1) { "Entry does not exist." }
+        }
+    }
+
+    private suspend fun record(
+        action: String,
+        before: List<LedgerEntryEntity>,
+        after: List<LedgerEntryEntity>,
+        entryId: String,
+        auditType: String,
+        nowEpochMs: Long,
+    ): Long {
+        val id = dao.insertChange(
+            ChangeLogEntity(
+                action = action, beforeJson = entriesToJson(before), afterJson = entriesToJson(after),
+                createdAtEpochMs = nowEpochMs,
+            ),
+        )
+        dao.insertAuditEvent(AuditEventEntity(UUID.randomUUID().toString(), entryId, auditType, 1, nowEpochMs))
+        return id
     }
 
     /**

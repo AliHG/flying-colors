@@ -17,6 +17,8 @@ data class LedgerSnapshot(
     val auditEvents: List<AuditEventEntity>,
     /** Added in schema v5; older backups have none. */
     val manualRates: List<ManualRateEntity> = emptyList(),
+    /** The undo history, added in schema v7; older backups have none. */
+    val changeLog: List<ChangeLogEntity> = emptyList(),
 )
 
 class InvalidBackupException(message: String) : Exception(message)
@@ -89,6 +91,13 @@ fun LedgerSnapshot.validate() {
         if (!ratePairs.add(setOf(rate.baseCode, rate.quoteCode))) fail("a currency pair has two manual rates.")
     }
 
+    if (changeLog.map { it.id }.toSet().size != changeLog.size) fail("duplicate history records.")
+    for (change in changeLog) {
+        if (change.action != CHANGE_DELETED && change.action != CHANGE_EDITED) fail("an unknown kind of history record.")
+        val readable = runCatching { change.before.isNotEmpty() && change.after.size >= 0 }.getOrDefault(false)
+        if (!readable) fail("a history record can't be read.")
+    }
+
     val sums = entries.groupBy { it.accountId }.mapValues { (_, list) -> list.sumOf { it.amountMinor } }
     for (account in accounts) {
         if (account.balanceMinor != (sums[account.id] ?: 0L)) fail("the balance of \"${account.name}\" doesn't match its entries.")
@@ -114,13 +123,11 @@ object LedgerSnapshotJson {
                 JSONObject().put("id", c.id).put("name", c.name).put("kind", c.kind.name)
                     .put("createdAtEpochMs", c.createdAtEpochMs)
             }))
-            .put("entries", JSONArray(snapshot.entries.map { e ->
-                JSONObject().put("id", e.id).put("accountId", e.accountId).put("kind", e.kind.name)
-                    .put("amountMinor", e.amountMinor).put("currencyCode", e.currencyCode)
-                    .put("categoryId", e.categoryId ?: JSONObject.NULL).put("note", e.note)
-                    .put("occurredAtEpochMs", e.occurredAtEpochMs).put("createdAtEpochMs", e.createdAtEpochMs)
-                    .put("reversesEntryId", e.reversesEntryId ?: JSONObject.NULL)
-                    .put("transferGroupId", e.transferGroupId ?: JSONObject.NULL)
+            .put("entries", JSONArray(snapshot.entries.map(::entryToJson)))
+            .put("changeLog", JSONArray(snapshot.changeLog.map { c ->
+                JSONObject().put("id", c.id).put("action", c.action).put("beforeJson", c.beforeJson)
+                    .put("afterJson", c.afterJson).put("createdAtEpochMs", c.createdAtEpochMs)
+                    .put("undoneAtEpochMs", c.undoneAtEpochMs ?: JSONObject.NULL)
             }))
             .put("auditEvents", JSONArray(snapshot.auditEvents.map { a ->
                 JSONObject().put("id", a.id).put("aggregateId", a.aggregateId).put("eventType", a.eventType)
@@ -156,16 +163,15 @@ object LedgerSnapshotJson {
                     createdAtEpochMs = o.getLong("createdAtEpochMs"),
                 )
             },
-            entries = root.getJSONArray("entries").objects().map { o ->
-                LedgerEntryEntity(
-                    id = o.getString("id"), accountId = o.getString("accountId"),
-                    kind = EntryKind.valueOf(o.getString("kind")), amountMinor = o.getLong("amountMinor"),
-                    currencyCode = o.getString("currencyCode"), categoryId = o.nullableString("categoryId"),
-                    note = o.getString("note"), occurredAtEpochMs = o.getLong("occurredAtEpochMs"),
-                    createdAtEpochMs = o.getLong("createdAtEpochMs"), reversesEntryId = o.nullableString("reversesEntryId"),
-                    transferGroupId = if (o.has("transferGroupId")) o.nullableString("transferGroupId") else null, // v6+
+            entries = root.getJSONArray("entries").objects().map(::entryFromJson),
+            // Absent before schema v7.
+            changeLog = root.optJSONArray("changeLog")?.objects()?.map { o ->
+                ChangeLogEntity(
+                    id = o.getLong("id"), action = o.getString("action"), beforeJson = o.getString("beforeJson"),
+                    afterJson = o.getString("afterJson"), createdAtEpochMs = o.getLong("createdAtEpochMs"),
+                    undoneAtEpochMs = if (o.isNull("undoneAtEpochMs")) null else o.getLong("undoneAtEpochMs"),
                 )
-            },
+            } ?: emptyList(),
             auditEvents = root.getJSONArray("auditEvents").objects().map { o ->
                 AuditEventEntity(
                     id = o.getString("id"), aggregateId = o.getString("aggregateId"), eventType = o.getString("eventType"),
@@ -185,6 +191,23 @@ object LedgerSnapshotJson {
     } catch (e: Exception) {
         throw InvalidBackupException("This backup file is damaged and can't be read.")
     }
+
+    fun entryToJson(e: LedgerEntryEntity): JSONObject =
+        JSONObject().put("id", e.id).put("accountId", e.accountId).put("kind", e.kind.name)
+            .put("amountMinor", e.amountMinor).put("currencyCode", e.currencyCode)
+            .put("categoryId", e.categoryId ?: JSONObject.NULL).put("note", e.note)
+            .put("occurredAtEpochMs", e.occurredAtEpochMs).put("createdAtEpochMs", e.createdAtEpochMs)
+            .put("reversesEntryId", e.reversesEntryId ?: JSONObject.NULL)
+            .put("transferGroupId", e.transferGroupId ?: JSONObject.NULL)
+
+    fun entryFromJson(o: JSONObject): LedgerEntryEntity = LedgerEntryEntity(
+        id = o.getString("id"), accountId = o.getString("accountId"),
+        kind = EntryKind.valueOf(o.getString("kind")), amountMinor = o.getLong("amountMinor"),
+        currencyCode = o.getString("currencyCode"), categoryId = o.nullableString("categoryId"),
+        note = o.getString("note"), occurredAtEpochMs = o.getLong("occurredAtEpochMs"),
+        createdAtEpochMs = o.getLong("createdAtEpochMs"), reversesEntryId = o.nullableString("reversesEntryId"),
+        transferGroupId = if (o.has("transferGroupId")) o.nullableString("transferGroupId") else null, // v6+
+    )
 
     private fun JSONArray.objects(): List<JSONObject> = (0 until length()).map { getJSONObject(it) }
 

@@ -33,12 +33,12 @@ private const val TRANSACTION_FILTER = """
 """
 
 /** Current schema version. Backups record it so a restore can check compatibility. */
-const val LEDGER_SCHEMA_VERSION = 6
+const val LEDGER_SCHEMA_VERSION = 7
 
 @Database(
     entities = [
         AccountEntity::class, CategoryEntity::class, LedgerEntryEntity::class, AuditEventEntity::class,
-        ManualRateEntity::class,
+        ManualRateEntity::class, ChangeLogEntity::class,
     ],
     version = LEDGER_SCHEMA_VERSION,
     exportSchema = true,
@@ -160,6 +160,44 @@ interface LedgerDao {
 
     @Query("UPDATE accounts SET balanceMinor = balanceMinor + :deltaMinor, updatedAtEpochMs = :updatedAtEpochMs WHERE id = :accountId")
     suspend fun applyBalanceDelta(accountId: String, deltaMinor: Long, updatedAtEpochMs: Long): Int
+
+    // --- Delete, edit and undo ---
+
+    @androidx.room.Update
+    suspend fun updateEntry(entry: LedgerEntryEntity): Int
+
+    @Query("DELETE FROM ledger_entries WHERE id = :entryId")
+    suspend fun deleteEntry(entryId: String): Int
+
+    @Query("SELECT * FROM ledger_entries WHERE reversesEntryId = :entryId")
+    suspend fun reversalOf(entryId: String): LedgerEntryEntity?
+
+    @Query("SELECT * FROM ledger_entries WHERE transferGroupId = :groupId")
+    suspend fun transferSides(groupId: String): List<LedgerEntryEntity>
+
+    @Insert(onConflict = OnConflictStrategy.ABORT)
+    suspend fun insertChange(change: ChangeLogEntity): Long
+
+    @Query("SELECT * FROM change_log WHERE id = :id")
+    suspend fun change(id: Long): ChangeLogEntity?
+
+    @Query("SELECT * FROM change_log WHERE undoneAtEpochMs IS NULL ORDER BY id DESC")
+    suspend fun activeChanges(): List<ChangeLogEntity>
+
+    @Query("SELECT * FROM change_log ORDER BY id DESC LIMIT :limit")
+    fun observeChanges(limit: Int): kotlinx.coroutines.flow.Flow<List<ChangeLogEntity>>
+
+    @Query("UPDATE change_log SET undoneAtEpochMs = :nowEpochMs WHERE id = :id AND undoneAtEpochMs IS NULL")
+    suspend fun markUndone(id: Long, nowEpochMs: Long): Int
+
+    @Query("SELECT * FROM change_log ORDER BY id")
+    suspend fun allChanges(): List<ChangeLogEntity>
+
+    @Insert(onConflict = OnConflictStrategy.ABORT)
+    suspend fun insertChanges(changes: List<ChangeLogEntity>)
+
+    @Query("DELETE FROM change_log")
+    suspend fun deleteAllChanges()
 
     // --- Backup export / restore (whole-ledger operations, always called inside one transaction) ---
 
