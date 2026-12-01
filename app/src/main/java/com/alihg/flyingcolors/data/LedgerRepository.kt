@@ -198,6 +198,12 @@ class LedgerRepository(private val database: LedgerDatabase) {
         }
     }
 
+    /** Moves an account or divider one place up (-1) or down (+1). */
+    suspend fun moveListItemBy(itemId: String, step: Int, nowEpochMs: Long) {
+        val index = database.withTransaction { listIds().indexOf(itemId) }
+        if (index >= 0) moveListItem(itemId, index + step, nowEpochMs)
+    }
+
     /** A new divider at [atIndex]; like the spare divider, it starts without a name. */
     suspend fun createDivider(atIndex: Int, sumCurrency: String, nowEpochMs: Long, name: String = ""): DividerEntity {
         require(isValidCurrencyCode(sumCurrency)) { "Unknown currency code: $sumCurrency" }
@@ -260,6 +266,11 @@ class LedgerRepository(private val database: LedgerDatabase) {
     /** True while some delete or edit that could still be undone would put an entry back into this account. */
     private suspend fun hasUndoHistory(accountId: String): Boolean =
         dao.activeChanges().any { change -> change.before.any { it.accountId == accountId } }
+
+    /** True when the account's currency can no longer change. */
+    suspend fun currencyLocked(accountId: String): Boolean = database.withTransaction {
+        dao.entryCount(accountId) > 0 || hasUndoHistory(accountId)
+    }
 
     /** Why an account can't be deleted right now, or null if it can. */
     suspend fun deleteBlocker(accountId: String): String? = database.withTransaction {

@@ -207,6 +207,7 @@ private fun FlyingColorsApp(
 ) {
     val accountList by remember { repository.observeAccounts() }.collectAsState(initial = emptyList())
     var showAddAccount by remember { mutableStateOf(false) }
+    var editAccountId by rememberSaveable { mutableStateOf<String?>(null) }
     var transactionAccount by remember { mutableStateOf<AccountEntity?>(null) }
     var copyDraft by remember { mutableStateOf<EntryDraft?>(null) }
     val appScope = rememberCoroutineScope()
@@ -294,6 +295,7 @@ private fun FlyingColorsApp(
                     onRecordTransaction = { copyDraft = null; transactionAccount = it },
                     onCopy = startCopy,
                     onEdit = startEdit,
+                    onEditAccount = { editAccountId = it },
                 )
                 else -> {
                     val accountsOnly = screen == Screen.ACCOUNTS
@@ -319,18 +321,25 @@ private fun FlyingColorsApp(
             }
         }
 
-        if (showAddAccount) {
-            AddAccountDialog(
-                existingNames = accountList.map { it.name.lowercase() }.toSet(),
-                onDismiss = { showAddAccount = false },
-                defaultCurrency = RatesSession.state.value.mainCurrency,
-                onCreate = { name, currency, showInDefault ->
-                    withContext(Dispatchers.IO) {
-                        repository.createAccount(name, currency, System.currentTimeMillis(), showInDefault)
-                    }
-                    showAddAccount = false
-                },
-            )
+        // The account form covers whatever is showing, like the transaction page.
+        val editedAccount = accountList.firstOrNull { it.id == editAccountId }
+        if (showAddAccount || editedAccount != null) {
+            key(editedAccount?.id) {
+                AccountFormScreen(
+                    repository = repository,
+                    account = editedAccount,
+                    accounts = accountList,
+                    defaultCurrency = RatesSession.state.value.mainCurrency,
+                    onDismiss = { showAddAccount = false; editAccountId = null },
+                    onDeleted = {
+                        editAccountId = null
+                        screen = detailFrom
+                    },
+                    onMove = { id, step ->
+                        withContext(Dispatchers.IO) { repository.moveListItemBy(id, step, System.currentTimeMillis()) }
+                    },
+                )
+            }
         }
 
         transactionAccount?.let { account ->
@@ -387,79 +396,6 @@ private fun FlyingColorsApp(
             )
         }
     }
-}
-
-@Composable
-private fun AddAccountDialog(
-    existingNames: Set<String>,
-    onDismiss: () -> Unit,
-    defaultCurrency: String,
-    onCreate: suspend (name: String, currencyCode: String, showInDefault: Boolean) -> Unit,
-) {
-    var name by remember { mutableStateOf("") }
-    var currency by remember { mutableStateOf(defaultCurrency) }
-    var showInDefault by remember { mutableStateOf(false) }
-    var saving by remember { mutableStateOf(false) }
-    var saveError by remember { mutableStateOf<String?>(null) }
-    val scope = rememberCoroutineScope()
-
-    val trimmedName = name.trim()
-    val nameError = when {
-        trimmedName.isEmpty() -> null // don't nag before the user types
-        trimmedName.lowercase() in existingNames -> "You already have an account with this name."
-        else -> null
-    }
-    val canSave = !saving && trimmedName.isNotEmpty() && nameError == null && isValidCurrencyCode(currency)
-
-    AlertDialog(
-        onDismissRequest = { if (!saving) onDismiss() },
-        title = { Text("New account") },
-        text = {
-            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                OutlinedTextField(
-                    value = name,
-                    onValueChange = { name = it.take(MAX_ACCOUNT_NAME_LENGTH); saveError = null },
-                    label = { Text("Name") },
-                    placeholder = { Text("e.g. Bank, Wallet, Savings") },
-                    singleLine = true,
-                    isError = nameError != null,
-                    supportingText = nameError?.let { { Text(it) } },
-                    keyboardOptions = KeyboardOptions(capitalization = KeyboardCapitalization.Words),
-                    modifier = Modifier.fillMaxWidth().testTag("account_name"),
-                )
-                CurrencyPicker(
-                    selected = currency,
-                    onSelected = { currency = it; saveError = null },
-                    label = "Currency",
-                    tag = "account_currency",
-                )
-                ShowInDefaultCurrencyRow(currency, showInDefault) { showInDefault = it }
-                saveError?.let {
-                    Text(it, color = MaterialTheme.colorScheme.error)
-                }
-            }
-        },
-        confirmButton = {
-            TextButton(
-                enabled = canSave,
-                onClick = {
-                    saving = true
-                    scope.launch {
-                        try {
-                            onCreate(trimmedName, currency, showInDefault && currency != defaultCurrency)
-                        } catch (e: Exception) {
-                            saveError = e.message ?: "Couldn't save the account."
-                            saving = false
-                        }
-                    }
-                },
-                modifier = Modifier.testTag("account_save"),
-            ) { Text("Add") }
-        },
-        dismissButton = {
-            TextButton(enabled = !saving, onClick = onDismiss) { Text("Cancel") }
-        },
-    )
 }
 
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)

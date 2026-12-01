@@ -376,6 +376,8 @@ fun NewTransactionScreen(
                                 .testTag("source_account")
                                 .padding(horizontal = 16.dp, vertical = 12.dp),
                         ) {
+                            AccountBadge(account.iconKey, account.colorKey, size = 28.dp)
+                            Spacer(Modifier.width(12.dp))
                             Text(account.name, style = MaterialTheme.typography.titleMedium, modifier = Modifier.weight(1f))
                             Text(formatMoney(account.balanceMinor, account.currencyCode))
                         }
@@ -518,6 +520,7 @@ fun NewTransactionScreen(
                                     detail = formatMoney(option.balanceMinor, option.currencyCode),
                                     selected = option.id == toAccountId,
                                     tag = "transfer_to",
+                                    account = option,
                                     onClick = {
                                         val committed = commitEditing()
                                         if (committed != null && option.id != toAccountId) {
@@ -646,6 +649,7 @@ fun NewTransactionScreen(
                             detail = formatMoney(option.balanceMinor, option.currencyCode),
                             selected = option.id == account.id,
                             tag = "from_account",
+                            account = option,
                             onClick = {
                                 pickingAccount = false
                                 if (option.id != account.id) {
@@ -756,12 +760,23 @@ private fun Hint(text: String, isError: Boolean = false) {
 
 /** A tappable account or category in the list, ticked when chosen. */
 @Composable
-private fun ChoiceRow(name: String, detail: String?, selected: Boolean, tag: String, onClick: () -> Unit) {
+private fun ChoiceRow(
+    name: String,
+    detail: String?,
+    selected: Boolean,
+    tag: String,
+    account: AccountEntity? = null,
+    onClick: () -> Unit,
+) {
     Column(modifier = Modifier.fillMaxWidth().clickable(onClick = onClick).testTag(tag)) {
         Row(
             verticalAlignment = Alignment.CenterVertically,
             modifier = Modifier.fillMaxWidth().height(52.dp).padding(horizontal = 16.dp),
         ) {
+            account?.let {
+                AccountBadge(it.iconKey, it.colorKey, size = 32.dp)
+                Spacer(Modifier.width(12.dp))
+            }
             Text(name, modifier = Modifier.weight(1f))
             detail?.let { Text(it) }
             if (selected) {
