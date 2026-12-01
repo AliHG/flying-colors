@@ -17,8 +17,11 @@ sealed interface TransferBasis {
     /** Your rate from Settings, or else the downloaded one. */
     data object DefaultRate : TransferBasis
 
-    /** A rate typed for this transfer; the received amount follows the sent amount at this rate. */
-    data class CustomRate(val text: String) : TransferBasis
+    /**
+     * A rate typed for this transfer; the received amount follows the sent amount at this rate.
+     * Normally "1 from = [text] to"; when [inverted], "1 to = [text] from".
+     */
+    data class CustomRate(val text: String, val inverted: Boolean = false) : TransferBasis
 
     /** What actually arrived; it stays put and the rate is worked out from the two amounts. */
     data class CustomReceived(val text: String) : TransferBasis
@@ -34,6 +37,8 @@ data class TransferQuote(
     val source: QuoteSource,
     val rateError: String? = null,
     val receivedError: String? = null,
+    /** True when [rateText] reads "1 to = x from" instead of "1 from = x to". */
+    val rateInverted: Boolean = false,
 )
 
 private const val RATE_DECIMALS = 8 // the most that parseManualRate accepts, so a shown rate can be edited
@@ -45,59 +50,95 @@ fun formatRate(rate: BigDecimal): String {
     return rounded.stripTrailingZeros().toPlainString()
 }
 
+/**
+ * [flip] is the direction the user chose to read the rate in; when null, the direction in which your
+ * (or the online) rate is 1 or more is used, e.g. "1 USD = 54.69 EGP" rather than "1 EGP = 0.0183 USD".
+ * The direction only changes how the rate is shown, never the amounts.
+ */
 fun transferQuote(
     sentMinor: Long?,
     from: String,
     to: String,
     sources: RateSources,
     basis: TransferBasis,
-): TransferQuote = when (basis) {
-    TransferBasis.DefaultRate -> {
-        val rate = ExchangeRates.rateFor(from, to, sources)
-        if (rate == null) {
-            TransferQuote("", "", null, QuoteSource.NO_RATE)
-        } else {
-            // Uses the exact rate, not the rounded text on screen.
-            val received = sentMinor?.let { runCatching { ExchangeRates.applyRate(it, from, to, rate.numerator, rate.denominator) } }
-            calculated(
-                rateText = formatRate(rate.value),
-                received = received,
-                to = to,
-                source = if (rate.origin == RateOrigin.MANUAL) QuoteSource.YOUR_RATE else QuoteSource.ONLINE_RATE,
-            )
-        }
-    }
+    flip: Boolean? = null,
+): TransferQuote {
+    val defaultRate = ExchangeRates.rateFor(from, to, sources)
+    val inverted = flip ?: (defaultRate != null && defaultRate.value < BigDecimal.ONE)
 
-    is TransferBasis.CustomRate -> {
-        val parsed = runCatching { parseManualRate(basis.text) }
-        val rate = parsed.getOrNull()
-        if (rate == null) {
-            TransferQuote(
-                rateText = basis.text,
-                receivedText = "",
-                receivedMinor = null,
-                source = QuoteSource.TYPED_RATE,
-                rateError = if (basis.text.isBlank()) null else parsed.exceptionOrNull()?.message,
-            )
-        } else {
-            val received = sentMinor?.let { runCatching { ExchangeRates.applyRate(it, from, to, rate) } }
-            calculated(basis.text, received, to, QuoteSource.TYPED_RATE)
+    val quote = when (basis) {
+        TransferBasis.DefaultRate -> {
+            if (defaultRate == null) {
+                TransferQuote("", "", null, QuoteSource.NO_RATE)
+            } else {
+                // Uses the exact rate, not the rounded text on screen.
+                val received = sentMinor?.let {
+                    runCatching { ExchangeRates.applyRate(it, from, to, defaultRate.numerator, defaultRate.denominator) }
+                }
+                val shown = if (inverted) {
+                    defaultRate.denominator.divide(defaultRate.numerator, MathContext.DECIMAL128)
+                } else {
+                    defaultRate.value
+                }
+                calculated(
+                    rateText = formatRate(shown),
+                    received = received,
+                    to = to,
+                    source = if (defaultRate.origin == RateOrigin.MANUAL) QuoteSource.YOUR_RATE else QuoteSource.ONLINE_RATE,
+                )
+            }
         }
-    }
 
-    is TransferBasis.CustomReceived -> {
-        val parsed = parseAmount(basis.text, to)
-        val received = parsed.minor
-        val rateText = if (sentMinor != null && sentMinor > 0 && received != null) {
-            formatRate(
-                BigDecimal.valueOf(received, fractionDigits(to))
-                    .divide(BigDecimal.valueOf(sentMinor, fractionDigits(from)), MathContext.DECIMAL128),
-            )
-        } else {
-            ""
+        is TransferBasis.CustomRate -> {
+            val parsed = runCatching { parseManualRate(basis.text) }
+            val rate = parsed.getOrNull()
+            val shownText = when {
+                basis.inverted == inverted -> basis.text // left exactly as typed
+                rate != null -> formatRate(BigDecimal.ONE.divide(rate, MathContext.DECIMAL128))
+                else -> ""
+            }
+            if (rate == null) {
+                TransferQuote(
+                    rateText = shownText,
+                    receivedText = "",
+                    receivedMinor = null,
+                    source = QuoteSource.TYPED_RATE,
+                    rateError = if (basis.text.isBlank()) null else parsed.exceptionOrNull()?.message,
+                )
+            } else {
+                val received = sentMinor?.let {
+                    runCatching {
+                        if (basis.inverted) {
+                            ExchangeRates.applyRate(it, from, to, BigDecimal.ONE, rate)
+                        } else {
+                            ExchangeRates.applyRate(it, from, to, rate)
+                        }
+                    }
+                }
+                calculated(shownText, received, to, QuoteSource.TYPED_RATE)
+            }
         }
-        TransferQuote(rateText, basis.text, received, QuoteSource.FROM_RECEIVED, receivedError = parsed.error)
+
+        is TransferBasis.CustomReceived -> {
+            val parsed = parseAmount(basis.text, to)
+            val received = parsed.minor
+            val rateText = if (sentMinor != null && sentMinor > 0 && received != null) {
+                val receivedMajor = BigDecimal.valueOf(received, fractionDigits(to))
+                val sentMajor = BigDecimal.valueOf(sentMinor, fractionDigits(from))
+                formatRate(
+                    if (inverted) {
+                        sentMajor.divide(receivedMajor, MathContext.DECIMAL128)
+                    } else {
+                        receivedMajor.divide(sentMajor, MathContext.DECIMAL128)
+                    },
+                )
+            } else {
+                ""
+            }
+            TransferQuote(rateText, basis.text, received, QuoteSource.FROM_RECEIVED, receivedError = parsed.error)
+        }
     }
+    return quote.copy(rateInverted = inverted)
 }
 
 private fun calculated(rateText: String, received: Result<Long>?, to: String, source: QuoteSource): TransferQuote {

@@ -304,7 +304,7 @@ private fun FlyingColorsApp(
         }
 
         transactionAccount?.let { account ->
-            RecordTransactionDialog(
+            NewTransactionScreen(
                 account = account,
                 allAccounts = accountList,
                 draft = copyDraft,

@@ -21,8 +21,14 @@ class TransferQuoteTest {
     private val manual = listOf(ManualRate("USD", "SAR", BigDecimal("3.8")), ManualRate("EUR", "SAR", BigDecimal("4.1")))
     private val both = RateSources(manual, table)
 
-    private fun quote(sent: Long?, from: String, to: String, basis: TransferBasis, sources: RateSources = both) =
-        transferQuote(sent, from, to, sources, basis)
+    private fun quote(
+        sent: Long?,
+        from: String,
+        to: String,
+        basis: TransferBasis,
+        sources: RateSources = both,
+        flip: Boolean? = null,
+    ) = transferQuote(sent, from, to, sources, basis, flip)
 
     @Test
     fun rateForPrefersYourRateInEitherDirectionThenChainThenOnline() {
@@ -123,6 +129,50 @@ class TransferQuoteTest {
         assertNull(q.receivedMinor)
         assertEquals(50_000L, quote(1000, "USD", "EGP", TransferBasis.CustomRate("50"), none).receivedMinor)
         assertEquals(50_000L, quote(1000, "USD", "EGP", TransferBasis.CustomReceived("500"), none).receivedMinor)
+    }
+
+    @Test
+    fun theRateIsShownTheWayRoundThatIsOneOrMore() {
+        val q = quote(100_00, "EGP", "USD", TransferBasis.DefaultRate)
+        assertEquals(true, q.rateInverted)
+        assertEquals("54.69", q.rateText) // 1 USD = 54.69 EGP
+        assertEquals(false, quote(null, "USD", "EGP", TransferBasis.DefaultRate).rateInverted)
+        assertEquals("1.07894737", quote(1000, "USD", "EUR", TransferBasis.DefaultRate).rateText)
+    }
+
+    @Test
+    fun flippingNeverChangesTheAmountReceived() {
+        val bases = listOf(
+            TransferBasis.DefaultRate,
+            TransferBasis.CustomRate("1.1", inverted = true),
+            TransferBasis.CustomRate("0.9"),
+            TransferBasis.CustomReceived("9.50"),
+        )
+        for (basis in bases) {
+            assertEquals(
+                basis.toString(),
+                quote(1000, "USD", "EUR", basis, flip = false).receivedMinor,
+                quote(1000, "USD", "EUR", basis, flip = true).receivedMinor,
+            )
+        }
+        assertEquals("0.92682927", quote(1000, "USD", "EUR", TransferBasis.DefaultRate, flip = false).rateText)
+    }
+
+    @Test
+    fun aRateTypedTheOtherWayRoundDivides() {
+        assertEquals(200L, quote(100_00, "EGP", "USD", TransferBasis.CustomRate("50", inverted = true)).receivedMinor)
+
+        val typed = TransferBasis.CustomRate("1.1", inverted = true) // 1 EUR = 1.1 USD
+        assertEquals(909L, quote(1000, "USD", "EUR", typed).receivedMinor)
+        assertEquals("1.1", quote(1000, "USD", "EUR", typed).rateText)
+        assertEquals("0.90909091", quote(1000, "USD", "EUR", typed, flip = false).rateText)
+    }
+
+    @Test
+    fun aReceivedAmountShowsItsRateInTheCurrentDirection() {
+        val received = TransferBasis.CustomReceived("2")
+        assertEquals("50", quote(100_00, "EGP", "USD", received).rateText)
+        assertEquals("0.02", quote(100_00, "EGP", "USD", received, flip = false).rateText)
     }
 
     @Test
