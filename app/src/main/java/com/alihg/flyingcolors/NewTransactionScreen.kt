@@ -91,10 +91,13 @@ import java.time.temporal.ChronoUnit
 
 /** What the page asks the app to save. Amounts are positive minor units; dates are epoch ms. */
 sealed interface RecordRequest {
+    /** The account chosen on the page (it can differ from the one the page was opened with). */
+    val accountId: String
     val note: String
     val occurredAtEpochMs: Long
 
     data class Entry(
+        override val accountId: String,
         val kind: EntryKind,
         val amountMinor: Long,
         val categoryId: String?,
@@ -103,6 +106,7 @@ sealed interface RecordRequest {
     ) : RecordRequest
 
     data class Transfer(
+        override val accountId: String,
         val toAccountId: String,
         val sentMinor: Long,
         val receivedMinor: Long,
@@ -135,7 +139,7 @@ private val dialogDateFormat = DateTimeFormatter.ofLocalizedDate(FormatStyle.MED
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalComposeUiApi::class, ExperimentalLayoutApi::class)
 @Composable
 fun NewTransactionScreen(
-    account: AccountEntity,
+    initialAccount: AccountEntity,
     allAccounts: List<AccountEntity>,
     categoriesFor: (EntryKind) -> Flow<List<CategoryEntity>>,
     onCreateCategory: suspend (name: String, kind: EntryKind) -> CategoryEntity,
@@ -144,6 +148,9 @@ fun NewTransactionScreen(
     draft: EntryDraft? = null,
 ) {
     val zone = ZoneId.systemDefault()
+    var sourceId by remember { mutableStateOf(initialAccount.id) }
+    var pickingAccount by remember { mutableStateOf(false) }
+    val account = allAccounts.firstOrNull { it.id == sourceId } ?: initialAccount
     val others = allAccounts.filter { it.id != account.id }
     var mode by remember {
         mutableStateOf(
@@ -275,6 +282,7 @@ fun NewTransactionScreen(
                 .atZone(zone).toInstant().toEpochMilli()
         val request = if (mode == Mode.TRANSFER) {
             RecordRequest.Transfer(
+                accountId = account.id,
                 toAccountId = checkNotNull(toAccount).id,
                 sentMinor = sent,
                 receivedMinor = if (crossCurrency) checkNotNull(quoteFor(form)?.receivedMinor) else sent,
@@ -283,7 +291,7 @@ fun NewTransactionScreen(
             )
         } else {
             val kind = if (mode == Mode.INCOME) EntryKind.INCOME else EntryKind.EXPENSE
-            RecordRequest.Entry(kind, sent, categoryId, note, occurredAt)
+            RecordRequest.Entry(account.id, kind, sent, categoryId, note, occurredAt)
         }
         saving = true
         scope.launch {
@@ -357,8 +365,17 @@ fun NewTransactionScreen(
             Box(modifier = Modifier.fillMaxSize().padding(padding)) {
                 Column(modifier = Modifier.fillMaxSize()) {
                     // The account and amounts stay put, so the keypad never hides them.
-                    Card(modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp)) {
-                        Row(modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 12.dp)) {
+                    Card(
+                        modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp),
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                // Editing keeps the entry's account; otherwise tap to choose another.
+                                .clickable(enabled = !isEdit) { if (commitEditing() != null) pickingAccount = true }
+                                .testTag("source_account")
+                                .padding(horizontal = 16.dp, vertical = 12.dp),
+                        ) {
                             Text(account.name, style = MaterialTheme.typography.titleMedium, modifier = Modifier.weight(1f))
                             Text(formatMoney(account.balanceMinor, account.currencyCode))
                         }
@@ -615,6 +632,37 @@ fun NewTransactionScreen(
                 }
             }
         }
+    }
+
+    if (pickingAccount) {
+        AlertDialog(
+            onDismissRequest = { pickingAccount = false },
+            title = { Text("Account") },
+            text = {
+                LazyColumn {
+                    items(allAccounts, key = { "from_" + it.id }) { option ->
+                        ChoiceRow(
+                            name = option.name,
+                            detail = formatMoney(option.balanceMinor, option.currencyCode),
+                            selected = option.id == account.id,
+                            tag = "from_account",
+                            onClick = {
+                                pickingAccount = false
+                                if (option.id != account.id) {
+                                    sourceId = option.id
+                                    if (toAccountId == option.id) toAccountId = null
+                                    // The old rate or received amount belonged to the old pair of currencies.
+                                    values = values.copy(basis = TransferBasis.DefaultRate)
+                                    rateFlip = null
+                                    saveError = null
+                                }
+                            },
+                        )
+                    }
+                }
+            },
+            confirmButton = { TextButton(onClick = { pickingAccount = false }) { Text("Cancel") } },
+        )
     }
 
     if (pickingDate) {

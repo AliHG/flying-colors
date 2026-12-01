@@ -326,7 +326,7 @@ private fun FlyingColorsApp(
 
         transactionAccount?.let { account ->
             NewTransactionScreen(
-                account = account,
+                initialAccount = account,
                 allAccounts = accountList,
                 draft = copyDraft,
                 categoriesFor = { kind -> repository.observeCategories(kind) },
@@ -351,17 +351,17 @@ private fun FlyingColorsApp(
                             repository.updateEntry(editingId, change, now)
                         } else when (request) {
                             is RecordRequest.Entry -> repository.recordEntry(
-                                accountId = account.id,
+                                accountId = request.accountId,
                                 kind = request.kind,
                                 amountMinor = request.amountMinor,
-                                currencyCode = account.currencyCode,
+                                currencyCode = accountList.first { it.id == request.accountId }.currencyCode,
                                 categoryId = request.categoryId,
                                 note = request.note,
                                 nowEpochMs = now,
                                 occurredAtEpochMs = request.occurredAtEpochMs,
                             )
                             is RecordRequest.Transfer -> repository.recordTransfer(
-                                fromAccountId = account.id,
+                                fromAccountId = request.accountId,
                                 toAccountId = request.toAccountId,
                                 sentMinor = request.sentMinor,
                                 receivedMinor = request.receivedMinor,
