@@ -183,6 +183,7 @@ fun NewTransactionScreen(
     var categorySearch by remember { mutableStateOf("") }
     var date by remember { mutableStateOf(LocalDate.now(zone)) }
     var time by remember { mutableStateOf(LocalTime.now(zone).truncatedTo(ChronoUnit.MINUTES)) }
+    var timePicked by remember { mutableStateOf(false) }
     var pickingDate by remember { mutableStateOf(false) }
     var pickingTime by remember { mutableStateOf(false) }
     var addingCategory by remember { mutableStateOf(false) }
@@ -259,7 +260,8 @@ fun NewTransactionScreen(
         val form = commitEditing() ?: return
         if (!isComplete(form)) return
         val sent = checkNotNull(parseAmount(form.amount, account.currencyCode).minor)
-        val occurredAt = date.atTime(time).atZone(zone).toInstant().toEpochMilli()
+        // Unless a time was picked, use the time of saving (with seconds), so entries keep the order they were made in.
+        val occurredAt = date.atTime(if (timePicked) time else LocalTime.now(zone)).atZone(zone).toInstant().toEpochMilli()
         val request = if (mode == Mode.TRANSFER) {
             RecordRequest.Transfer(
                 toAccountId = checkNotNull(toAccount).id,
@@ -618,6 +620,7 @@ fun NewTransactionScreen(
             confirmButton = {
                 TextButton(onClick = {
                     time = LocalTime.of(state.hour, state.minute)
+                    timePicked = true
                     pickingTime = false
                 }) { Text("OK") }
             },
