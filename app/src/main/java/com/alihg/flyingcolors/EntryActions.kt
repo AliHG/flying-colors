@@ -1,11 +1,11 @@
 package com.alihg.flyingcolors
 
-import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.SnackbarDuration
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.SnackbarResult
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.ui.graphics.Color
 import com.alihg.flyingcolors.data.isTransfer
 import com.alihg.flyingcolors.data.EntryWithCategory
 import com.alihg.flyingcolors.data.LedgerRepository
@@ -55,10 +55,10 @@ fun SwipeableEntry(
     onEdit: () -> Unit,
     content: @Composable () -> Unit,
 ) {
-    val colors = MaterialTheme.colorScheme
-    val copy = SwipeAction("Copy", colors.primary, colors.onPrimary, "swipe_copy", onCopy)
-    val delete = SwipeAction("Delete", colors.error, colors.onError, "swipe_delete", onDelete)
-    val edit = SwipeAction("Edit", colors.tertiary, colors.onTertiary, "swipe_edit", onEdit)
+    // Fixed, strongly different colours (white text), so Delete can't be mistaken for Edit in either theme.
+    val copy = SwipeAction("Copy", Color(0xFF1565C0), Color.White, "swipe_copy", onCopy)
+    val delete = SwipeAction("Delete", Color(0xFFB3261E), Color.White, "swipe_delete", onDelete)
+    val edit = SwipeAction("Edit", Color(0xFF9A5B00), Color.White, "swipe_edit", onEdit)
     SwipeRow(
         leading = listOfNotNull(edit.takeIf { row.canEdit }),
         trailing = listOfNotNull(copy.takeIf { row.canCopy }, delete, edit.takeIf { row.canEdit }),
