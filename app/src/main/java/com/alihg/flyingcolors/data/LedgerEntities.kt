@@ -159,6 +159,14 @@ data class TransactionRow(
     fun asEntryWithCategory() = EntryWithCategory(entry, categoryName, reversedByEntryId, originalNote, transferAccountName)
 }
 
+/** Query result (not a table): when, in what currency, what kind and how much. */
+data class MoneyMove(
+    val occurredAtEpochMs: Long,
+    val currencyCode: String,
+    val kind: EntryKind,
+    val amountMinor: Long,
+)
+
 /** Income/expense totals for one currency within a filtered set of entries (reversals net out by kind). */
 data class CurrencyTotals(
     val currencyCode: String,

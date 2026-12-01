@@ -166,6 +166,10 @@ interface LedgerDao {
     @Query("UPDATE accounts SET balanceMinor = balanceMinor + :deltaMinor, updatedAtEpochMs = :updatedAtEpochMs WHERE id = :accountId")
     suspend fun applyBalanceDelta(accountId: String, deltaMinor: Long, updatedAtEpochMs: Long): Int
 
+    /** The bare facts of every entry, for the month headers (which must cover all months, however many rows). */
+    @Query("SELECT occurredAtEpochMs, currencyCode, kind, amountMinor FROM ledger_entries")
+    fun observeMoneyMoves(): kotlinx.coroutines.flow.Flow<List<MoneyMove>>
+
     // --- Delete, edit and undo ---
 
     @androidx.room.Update

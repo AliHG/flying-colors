@@ -325,6 +325,8 @@ class LedgerRepository(private val database: LedgerDatabase) {
         reversals.first()
     }
 
+    fun observeMoneyMoves(): Flow<List<MoneyMove>> = dao.observeMoneyMoves()
+
     fun observeChanges(limit: Int = HISTORY_LIMIT): Flow<List<ChangeLogEntity>> = dao.observeChanges(limit)
 
     /**
